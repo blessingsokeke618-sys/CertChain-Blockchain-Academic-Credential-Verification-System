@@ -190,12 +190,16 @@ describe('POST /api/account/erase — route handler', async () => {
                         select: vi.fn().mockReturnThis(),
                         eq: vi.fn().mockReturnThis(),
                         maybeSingle: vi.fn().mockResolvedValue({ data: mockStudent }),
-                        update: vi.fn().mockReturnThis(),
+                        update: vi.fn(() => ({
+                            eq: vi.fn().mockResolvedValue({ error: null }),
+                        })),
                     };
                 }
                 if (table === 'institutions') {
                     return {
-                        update: vi.fn().mockReturnThis(),
+                        update: vi.fn(() => ({
+                            eq: vi.fn().mockResolvedValue({ error: null }),
+                        })),
                         select: vi.fn().mockReturnThis(),
                         eq: vi.fn().mockResolvedValue({ data: null, error: null }),
                     };
@@ -233,6 +237,103 @@ describe('POST /api/account/erase — route handler', async () => {
         expect(completedUpdate?.completed_at).toBeTruthy();
         // No failed update should have been written.
         expect(erasureUpdates.find((u) => u.status === 'failed')).toBeUndefined();
+        // The auth user must have been deleted once all unlinks succeeded.
+        expect(mockServiceClient.auth.admin.deleteUser).toHaveBeenCalledWith('user-uuid');
+    });
+
+    it('aborts with a retryable error when a business-record unlink update fails', async () => {
+        const erasureUpdates: Array<Record<string, unknown>> = [];
+        const deleteUser = vi.fn().mockResolvedValue({ error: null });
+
+        vi.mocked(requireAuthenticatedRequest).mockResolvedValue({
+            ok: true,
+            userId: 'user-uuid',
+            user: { id: 'user-uuid', email: 'test@example.com' } as never,
+            accessToken: 'mock-token',
+        });
+
+        vi.mocked(unpinFromPinata).mockResolvedValue(true);
+
+        // Configure per-table unlink update results. The students unlink
+        // succeeds while the institutions unlink fails.
+        const unlinkErrors: Record<string, { message: string } | null> = {
+            students: null,
+            institutions: { message: 'unlink failed' },
+        };
+
+        const mockServiceClient = {
+            from: vi.fn().mockImplementation((table: string) => {
+                if (table === 'erasure_requests') {
+                    return {
+                        insert: vi.fn().mockReturnThis(),
+                        select: vi.fn().mockReturnThis(),
+                        single: vi.fn().mockResolvedValue({ data: { id: 'er-311' }, error: null }),
+                        update: vi.fn().mockImplementation((fields: Record<string, unknown>) => {
+                            erasureUpdates.push(fields);
+                            return { eq: vi.fn().mockResolvedValue({ error: null }) };
+                        }),
+                        eq: vi.fn().mockReturnThis(),
+                    };
+                }
+                if (table === 'students') {
+                    return {
+                        select: vi.fn().mockReturnThis(),
+                        eq: vi.fn().mockReturnThis(),
+                        maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'student-uuid' } }),
+                        update: vi.fn(() => ({
+                            eq: vi.fn().mockResolvedValue({ error: unlinkErrors.students }),
+                        })),
+                    };
+                }
+                if (table === 'institutions') {
+                    return {
+                        update: vi.fn(() => ({
+                            eq: vi.fn().mockResolvedValue({ error: unlinkErrors.institutions }),
+                        })),
+                        select: vi.fn().mockReturnThis(),
+                        eq: vi.fn().mockResolvedValue({ data: null, error: null }),
+                    };
+                }
+                if (table === 'credentials') {
+                    return {
+                        select: vi.fn().mockReturnThis(),
+                        eq: vi.fn().mockResolvedValue({ data: [] }),
+                    };
+                }
+                if (table === 'institution_users') {
+                    return {
+                        select: vi.fn(() => ({ eq: vi.fn(() => Promise.resolve({ data: [], error: null })) })),
+                    };
+                }
+                return { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis() };
+            }),
+            rpc: vi.fn().mockResolvedValue({ error: null }),
+            auth: { admin: { deleteUser } },
+        };
+
+        vi.mocked(getServiceRoleClient).mockReturnValue(mockServiceClient as never);
+
+        const req = new Request('http://localhost/api/account/erase', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer mock-token' },
+        });
+        // @ts-expect-error NextRequest vs Request
+        const res = await POST(req);
+
+        // Must not report success when unlinking failed.
+        expect(res.status).not.toBe(204);
+        expect(res.status).toBeGreaterThanOrEqual(500);
+        const body = await res.json();
+        expect(body.success).toBe(false);
+
+        // Auth user must NOT be deleted while business records still reference it.
+        expect(deleteUser).not.toHaveBeenCalled();
+
+        // The erasure request must be marked failed with a reason.
+        const failedUpdate = erasureUpdates.find((u) => u.status === 'failed');
+        expect(failedUpdate).toBeDefined();
+        expect(failedUpdate?.failure_reason).toBeTruthy();
+        expect(erasureUpdates.find((u) => u.status === 'completed')).toBeUndefined();
     });
 
     it('marks the row completed even when auth user deletion soft-fails', async () => {
@@ -400,7 +501,9 @@ describe('POST /api/account/erase — route handler', async () => {
                         select: vi.fn().mockReturnThis(),
                         eq: vi.fn().mockReturnThis(),
                         maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'stu-1' } }),
-                        update: vi.fn().mockReturnThis(),
+                        update: vi.fn(() => ({
+                            eq: vi.fn().mockResolvedValue({ error: null }),
+                        })),
                     };
                 }
                 if (table === 'credentials') {
@@ -589,5 +692,93 @@ describe('POST /api/account/erase — rate limiting', async () => {
             expect.objectContaining({ identifier: 'user-uuid', prefix: 'account-erase-user' }),
         );
         expect(getServiceRoleClient).not.toHaveBeenCalled();
+    });
+});
+
+describe('POST /api/account/erase — unlink failure handling (#311)', async () => {
+    const { requireAuthenticatedRequest, getServiceRoleClient } = await import('@/lib/serverAuth');
+    const { POST } = await import('@/app/api/account/erase/route');
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    it('returns a retryable error and skips auth deletion when a student unlink update rejects', async () => {
+        const erasureUpdates: Array<Record<string, unknown>> = [];
+        const deleteUser = vi.fn().mockResolvedValue({ error: null });
+
+        vi.mocked(requireAuthenticatedRequest).mockResolvedValue({
+            ok: true,
+            userId: 'user-uuid',
+            user: { id: 'user-uuid', email: 'test@example.com' } as never,
+            accessToken: 'mock-token',
+        });
+
+        const client = {
+            from: vi.fn((table: string) => {
+                if (table === 'erasure_requests') {
+                    return {
+                        insert: vi.fn().mockReturnThis(),
+                        select: vi.fn().mockReturnThis(),
+                        single: vi.fn(async () => ({ data: { id: 'er-311b' }, error: null })),
+                        update: vi.fn((fields: Record<string, unknown>) => {
+                            erasureUpdates.push(fields);
+                            return { eq: vi.fn(async () => ({ error: null })) };
+                        }),
+                        eq: vi.fn().mockReturnThis(),
+                    };
+                }
+                if (table === 'students') {
+                    return {
+                        select: vi.fn().mockReturnThis(),
+                        eq: vi.fn().mockReturnThis(),
+                        maybeSingle: vi.fn(async () => ({ data: { id: 'student-uuid' } })),
+                        update: vi.fn(() => ({
+                            eq: vi.fn().mockRejectedValue(new Error('connection reset')),
+                        })),
+                    };
+                }
+                if (table === 'institutions') {
+                    return {
+                        update: vi.fn(() => ({
+                            eq: vi.fn().mockResolvedValue({ error: null }),
+                        })),
+                        select: vi.fn().mockReturnThis(),
+                        eq: vi.fn().mockResolvedValue({ data: null, error: null }),
+                    };
+                }
+                if (table === 'credentials') {
+                    return {
+                        select: vi.fn().mockReturnThis(),
+                        eq: vi.fn().mockResolvedValue({ data: [] }),
+                    };
+                }
+                if (table === 'institution_users') {
+                    return {
+                        select: vi.fn(() => ({ eq: vi.fn(() => Promise.resolve({ data: [], error: null })) })),
+                    };
+                }
+                return { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis() };
+            }),
+            rpc: vi.fn(async () => ({ error: null })),
+            auth: { admin: { deleteUser } },
+        };
+
+        vi.mocked(getServiceRoleClient).mockReturnValue(client as never);
+
+        const req = new Request('http://localhost/api/account/erase', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer mock-token' },
+        });
+        // @ts-expect-error NextRequest vs Request
+        const res = await POST(req);
+
+        expect(res.status).not.toBe(204);
+        expect(res.status).toBeGreaterThanOrEqual(500);
+        const body = await res.json();
+        expect(body.success).toBe(false);
+        expect(deleteUser).not.toHaveBeenCalled();
+        expect(erasureUpdates.find((u) => u.status === 'failed')).toBeDefined();
+        expect(erasureUpdates.find((u) => u.status === 'completed')).toBeUndefined();
     });
 });

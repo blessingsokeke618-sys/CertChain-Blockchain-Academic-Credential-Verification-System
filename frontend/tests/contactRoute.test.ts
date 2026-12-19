@@ -106,4 +106,80 @@ describe('POST /api/contact', () => {
             user_agent: null,
         });
     });
+
+    it('returns success without inserting when the honeypot field is filled', async () => {
+        const response = await POST(
+            contactRequest(
+                validBody({
+                    company: 'Spam Co',
+                }),
+            ),
+        );
+
+        expect(response.status).toBe(200);
+        const payload = await response.json();
+        expect(payload).toMatchObject({ ok: true });
+        expect(mockInsert).not.toHaveBeenCalled();
+    });
+
+    it('returns success without inserting when the form is submitted too quickly', async () => {
+        const response = await POST(
+            contactRequest(
+                validBody({
+                    startedAt: Date.now(),
+                }),
+            ),
+        );
+
+        expect(response.status).toBe(200);
+        const payload = await response.json();
+        expect(payload).toMatchObject({ ok: true });
+        expect(mockInsert).not.toHaveBeenCalled();
+    });
+
+    it('returns 429 without inserting when the in-memory rate limit is exceeded', async () => {
+        let lastResponse: Response | undefined;
+        for (let i = 0; i < 20; i += 1) {
+            lastResponse = await POST(contactRequest(validBody()));
+            if (lastResponse.status === 429) {
+                break;
+            }
+        }
+
+        expect(lastResponse?.status).toBe(429);
+        expect(mockInsert).not.toHaveBeenCalled();
+    });
+
+    it('returns 429 without inserting when the DB flood count is exceeded', async () => {
+        mockCount.mockResolvedValue({ count: 1000, error: null });
+
+        const response = await POST(contactRequest(validBody()));
+
+        expect(response.status).toBe(429);
+        expect(mockInsert).not.toHaveBeenCalled();
+    });
+
+    it('accepts a valid submission and inserts the normalized row', async () => {
+        const response = await POST(
+            contactRequest(
+                validBody({
+                    name: '  Grace   Hopper ',
+                    email: '  GRACE@EXAMPLE.COM ',
+                    message: '  Hello   there.  ',
+                }),
+            ),
+        );
+
+        expect(response.status).toBe(200);
+        const payload = await response.json();
+        expect(payload).toMatchObject({ ok: true });
+        expect(mockInsert).toHaveBeenCalledTimes(1);
+        expect(mockInsert).toHaveBeenCalledWith({
+            name: 'Grace Hopper',
+            email: 'grace@example.com',
+            message: 'Hello there.',
+            ip_hash: expect.any(String),
+            user_agent: null,
+        });
+    });
 });

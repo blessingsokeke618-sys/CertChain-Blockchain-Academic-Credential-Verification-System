@@ -237,6 +237,8 @@ describe('runPinKeeperSweepPure', () => {
         expect(callOrder).toEqual(['pinata-check', 'pinata-repair', 'secondary-submit']);
         expect(summary.healthy).toBe(2);
         expect(summary.repaired).toBe(2); // both started non-pinned and ended pinned
+        expect(summary.redundantCredentialIds).toEqual(['cred-1']);
+        expect(summary.degradedCredentialIds).toEqual([]);
     });
 
     it('flags a credential as critical only when zero providers end up healthy', async () => {
@@ -250,6 +252,7 @@ describe('runPinKeeperSweepPure', () => {
         const summary = await runPinKeeperSweepPure(candidates, deps);
 
         expect(summary.criticalCredentialIds).toEqual(['cred-1']);
+        expect(summary.degradedCredentialIds).toEqual([]);
         expect(summary.stillFailing).toBe(1); // pinata failed; secondary is not_configured, not "failed"
     });
 
@@ -263,6 +266,88 @@ describe('runPinKeeperSweepPure', () => {
         const summary = await runPinKeeperSweepPure(candidates, deps);
 
         expect(summary.criticalCredentialIds).toEqual([]);
+        expect(summary.degradedCredentialIds).toEqual(['cred-1']);
+    });
+
+    it('classifies a credential with only one healthy provider as degraded and reports its id', async () => {
+        const deps = makeDeps({
+            checkPinataPinStatus: vi.fn().mockResolvedValue('pinned'),
+            isSecondaryPinningConfigured: vi.fn().mockReturnValue(false),
+        });
+
+        const candidates = [pinataCandidate({ status: 'pinned' }), secondaryCandidate({ status: 'failed' })];
+        const summary = await runPinKeeperSweepPure(candidates, deps);
+
+        expect(summary.degradedCredentialIds).toEqual(['cred-1']);
+        expect(summary.redundantCredentialIds).toEqual([]);
+        expect(summary.criticalCredentialIds).toEqual([]);
+    });
+
+    it('classifies a credential with both providers healthy as redundant', async () => {
+        const deps = makeDeps({
+            checkPinataPinStatus: vi.fn().mockResolvedValue('pinned'),
+            getSecondaryPinStatus: vi.fn().mockResolvedValue({ requestId: 'req-1', status: 'pinned' }),
+        });
+
+        const candidates = [
+            pinataCandidate({ status: 'pinned' }),
+            secondaryCandidate({ status: 'pinned', providerRequestId: 'req-1' }),
+        ];
+        const summary = await runPinKeeperSweepPure(candidates, deps);
+
+        expect(summary.redundantCredentialIds).toEqual(['cred-1']);
+        expect(summary.degradedCredentialIds).toEqual([]);
+        expect(summary.criticalCredentialIds).toEqual([]);
+    });
+
+    it('fires an alert when a credential is degraded (secondary pin missing)', async () => {
+        const captureException = vi.fn();
+        const deps = makeDeps({
+            checkPinataPinStatus: vi.fn().mockResolvedValue('pinned'),
+            isSecondaryPinningConfigured: vi.fn().mockReturnValue(false),
+            captureException,
+        });
+
+        const candidates = [pinataCandidate({ status: 'pinned' }), secondaryCandidate({ status: 'failed' })];
+        await runPinKeeperSweepPure(candidates, deps);
+
+        expect(captureException).toHaveBeenCalled();
+        const alertArg = captureException.mock.calls[0]?.[0];
+        expect(String(alertArg?.message ?? alertArg)).toMatch(/degraded/i);
+    });
+
+    it('fires an alert when a credential is critical', async () => {
+        const captureException = vi.fn();
+        const deps = makeDeps({
+            checkPinataPinStatus: vi.fn().mockResolvedValue('missing'),
+            pinJsonToPinata: vi.fn().mockRejectedValue(new Error('pinata down')),
+            isSecondaryPinningConfigured: vi.fn().mockReturnValue(false),
+            captureException,
+        });
+
+        const candidates = [pinataCandidate({ status: 'failed' }), secondaryCandidate({ status: 'failed' })];
+        await runPinKeeperSweepPure(candidates, deps);
+
+        expect(captureException).toHaveBeenCalled();
+        const alertArg = captureException.mock.calls[0]?.[0];
+        expect(String(alertArg?.message ?? alertArg)).toMatch(/critical/i);
+    });
+
+    it('does not fire an alert when all credentials are redundant', async () => {
+        const captureException = vi.fn();
+        const deps = makeDeps({
+            checkPinataPinStatus: vi.fn().mockResolvedValue('pinned'),
+            getSecondaryPinStatus: vi.fn().mockResolvedValue({ requestId: 'req-1', status: 'pinned' }),
+            captureException,
+        });
+
+        const candidates = [
+            pinataCandidate({ status: 'pinned' }),
+            secondaryCandidate({ status: 'pinned', providerRequestId: 'req-1' }),
+        ];
+        await runPinKeeperSweepPure(candidates, deps);
+
+        expect(captureException).not.toHaveBeenCalled();
     });
 
     it('counts erased credentials separately and never as critical', async () => {
@@ -277,6 +362,7 @@ describe('runPinKeeperSweepPure', () => {
 
         expect(summary.erasedSkipped).toBe(2);
         expect(summary.criticalCredentialIds).toEqual([]);
+        expect(summary.degradedCredentialIds).toEqual([]);
         expect(summary.stillFailing).toBe(0);
     });
 
@@ -298,6 +384,7 @@ describe('runPinKeeperSweepPure', () => {
         expect(summary.checked).toBe(4);
         expect(summary.healthy).toBe(2); // one 'pinned' pinata row per credential
         expect(summary.criticalCredentialIds).toEqual([]);
+        expect(summary.degradedCredentialIds).toEqual(['cred-a', 'cred-b']);
     });
 });
 
@@ -379,6 +466,8 @@ describe('runPinKeeperSweep (Supabase orchestration)', () => {
             stillFailing: 0,
             erasedSkipped: 0,
             criticalCredentialIds: [],
+            degradedCredentialIds: [],
+            redundantCredentialIds: [],
             updates: [],
         });
     });
@@ -420,6 +509,7 @@ describe('runPinKeeperSweep (Supabase orchestration)', () => {
 
         expect(summary.checked).toBe(2);
         expect(summary.healthy).toBe(1);
+        expect(summary.degradedCredentialIds).toEqual(['cred-1']);
         expect(supabase.updateCalls).toHaveLength(2);
         expect(supabase.updateCalls.map((c) => c.id).sort()).toEqual(['pin-1', 'pin-2']);
         const pinataUpdate = supabase.updateCalls.find((c) => c.id === 'pin-1')!.values as Record<string, unknown>;

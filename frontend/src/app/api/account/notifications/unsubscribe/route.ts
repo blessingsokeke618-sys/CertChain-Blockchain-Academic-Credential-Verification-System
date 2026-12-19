@@ -113,23 +113,37 @@ export async function POST(request: NextRequest) {
 
         const supabase = getServiceRoleClient();
 
-        const { data: profile } = await supabase
+        const { data: profile, error: profileError } = await supabase
             .from('profiles')
             .select('notification_preferences')
             .eq('id', userId)
             .single();
 
-        if (profile) {
-            const prefs =
-                (profile.notification_preferences as Record<string, boolean> | null) ?? {};
-            prefs.email_issued = false;
-            prefs.email_revoked = false;
-            prefs.email_verified = false;
+        if (profileError || !profile) {
+            structuredLog('ERROR', 'Failed to load profile for unsubscribe', 'system', {
+                userId,
+                error: profileError ? String(profileError.message ?? profileError) : 'Profile not found',
+            });
+            return settingsRedirect(request, '?error=true');
+        }
 
-            await supabase
-                .from('profiles')
-                .update({ notification_preferences: prefs })
-                .eq('id', userId);
+        const prefs =
+            (profile.notification_preferences as Record<string, boolean> | null) ?? {};
+        prefs.email_issued = false;
+        prefs.email_revoked = false;
+        prefs.email_verified = false;
+
+        const { error: updateError } = await supabase
+            .from('profiles')
+            .update({ notification_preferences: prefs })
+            .eq('id', userId);
+
+        if (updateError) {
+            structuredLog('ERROR', 'Failed to persist unsubscribe preference', 'system', {
+                userId,
+                error: String(updateError.message ?? updateError),
+            });
+            return settingsRedirect(request, '?error=true');
         }
 
         structuredLog('INFO', 'User unsubscribed from notification emails', 'system', { userId });

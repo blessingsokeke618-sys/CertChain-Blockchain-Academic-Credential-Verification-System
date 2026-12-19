@@ -28,6 +28,7 @@ const USER_B = '22222222-2222-2222-2222-222222222222';
 type MockState = {
     updateCalls: Array<{ userId: string; prefs: Record<string, boolean> }>;
     profiles: Record<string, { notification_preferences: Record<string, boolean> } | undefined>;
+    updateError: { message: string } | null;
 };
 
 let state: MockState;
@@ -51,7 +52,7 @@ function buildSupabaseMock() {
                 update: vi.fn((newPrefs: Record<string, boolean>) => ({
                     eq: vi.fn(async (_col: string, val: string) => {
                         state.updateCalls.push({ userId: val, prefs: newPrefs });
-                        return { error: null };
+                        return { error: state.updateError };
                     }),
                 })),
             };
@@ -95,6 +96,7 @@ beforeEach(() => {
             [USER_A]: { notification_preferences: { email_issued: true, email_revoked: true, email_verified: true } },
             [USER_B]: { notification_preferences: { email_issued: true, email_revoked: true, email_verified: true } },
         },
+        updateError: null,
     };
 
     mockGetServiceRoleClient.mockReturnValue(buildSupabaseMock());
@@ -212,6 +214,23 @@ describe('POST /api/account/notifications/unsubscribe', () => {
                 },
             },
         });
+    });
+
+    it('redirects to an error state when the preference update fails (issue #312)', async () => {
+        const { POST } = await import('../src/app/api/account/notifications/unsubscribe/route');
+        const token = createUnsubscribeToken(USER_A);
+        state.updateError = { message: 'db write failed' };
+
+        const response = await POST(unsubscribeRequest('POST', { userId: USER_A, token }));
+
+        expect(response.status).toBe(307);
+        const location = response.headers.get('location') ?? '';
+        expect(location).toContain('error=true');
+        expect(location).not.toContain('unsubscribed=true');
+        expect(state.updateCalls).toHaveLength(1);
+        expect(
+            mockStructuredLog.mock.calls.some((call) => String(call[0]).includes('unsubscribed')),
+        ).toBe(false);
     });
 
     it('enforces a per-account quota across rotating IPs and returns 429 without mutating', async () => {
