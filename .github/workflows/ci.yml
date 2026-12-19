@@ -15,6 +15,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  seed-database:
+    name: Supabase Migrations & Seed
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./frontend
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Start local Supabase and load seed
+        run: |
+          supabase start
+          supabase db reset --local
+
   secret-scan:
     name: Secret Scan (Gitleaks)
     runs-on: ubuntu-latest

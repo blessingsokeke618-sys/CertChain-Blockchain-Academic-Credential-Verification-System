@@ -4,6 +4,7 @@ import { rpc, scValToNative } from '@stellar/stellar-sdk';
 import { createClient } from '@supabase/supabase-js';
 import { getConfiguredContractId } from '../src/lib/runtimeConfig';
 import { evaluateIndexerLag, formatLagMetric } from './indexerHealth';
+import { insertCredentialIfMissing } from './indexerCredential';
 import { syncLedgerRange } from './indexerSync';
 
 const RPC_URL = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL;
@@ -111,22 +112,18 @@ async function processEvent(event: rpc.Api.EventResponse) {
 
         const studentId = stuData?.id || null;
 
-        const { error } = await supabase
-            .from('credentials')
-            .upsert({
-                token_id: tokenId,
-                student_id: studentId,
-                student_wallet_address: student,
-                institution_id: institutionId,
-                issuer_wallet_address: issuer,
-                ipfs_hash: ipfsHash,
-                blockchain_hash: credentialHash,
-                metadata: {}, // Empty for indexed-only ones if not known
-                issued_at: new Date(event.ledgerClosedAt).toISOString(),
-                revoked: false
-            }, { onConflict: 'token_id' });
-
-        if (error) throw error;
+        await insertCredentialIfMissing(supabase, {
+            token_id: tokenId,
+            student_id: studentId,
+            student_wallet_address: student,
+            institution_id: institutionId,
+            issuer_wallet_address: issuer,
+            ipfs_hash: ipfsHash,
+            blockchain_hash: credentialHash,
+            metadata: {}, // Empty for indexed-only ones if not known
+            issued_at: new Date(event.ledgerClosedAt).toISOString(),
+            revoked: false,
+        });
     } else if (eventName === 'cred_rev') {
         const tokenId = topics[1]?.toString();
         const { error } = await supabase

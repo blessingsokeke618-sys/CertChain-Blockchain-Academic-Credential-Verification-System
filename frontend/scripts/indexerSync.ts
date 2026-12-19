@@ -45,6 +45,7 @@ export async function syncLedgerRange<E extends { ledger: number }>(
     let pages = 0;
     let cursor: string | undefined;
     let reachedEnd = false;
+    let cursorlessLastLedger: number | undefined;
 
     while (!reachedEnd) {
         if (pages >= maxPages) {
@@ -69,14 +70,7 @@ export async function syncLedgerRange<E extends { ledger: number }>(
             break;
         }
 
-        // Refuse to guess paging state. Without a new cursor we cannot prove
-        // the range is complete, and a repeated cursor would replay the page.
-        if (!nextCursor) {
-            throw new Error(
-                `RPC returned ${events.length} event(s) without a cursor while syncing ledgers ${startLedger}–${endLedger}; retrying later.`,
-            );
-        }
-        if (nextCursor === cursor) {
+        if (nextCursor && nextCursor === cursor) {
             throw new Error(
                 `RPC returned a repeated cursor while syncing ledgers ${startLedger}–${endLedger}; aborting to avoid replaying a page.`,
             );
@@ -99,6 +93,15 @@ export async function syncLedgerRange<E extends { ledger: number }>(
             }
         }
 
+        if (!nextCursor) {
+            cursorlessLastLedger = events.reduce<number | undefined>((latest, event) => {
+                if (event.ledger < startLedger || event.ledger > endLedger) return latest;
+                return latest === undefined ? event.ledger : Math.max(latest, event.ledger);
+            }, undefined);
+            reachedEnd = true;
+            continue;
+        }
+
         cursor = nextCursor;
     }
 
@@ -107,7 +110,7 @@ export async function syncLedgerRange<E extends { ledger: number }>(
         undefined,
     );
     const lastCompleteLedger = firstFailedLedger === undefined
-        ? endLedger
+        ? cursorlessLastLedger ?? endLedger
         : Math.max(startLedger - 1, firstFailedLedger - 1);
 
     return { lastCompleteLedger, processed, failedEvents };

@@ -143,6 +143,24 @@ describe('GET /api/cron/retention', () => {
         );
     });
 
+    it('records lock contention as a skipped run rather than a failure', async () => {
+        mockGetServiceRoleClient.mockReturnValue(
+            rpcClient({ data: { status: 'skipped', reason: 'already_running' } }),
+        );
+
+        const response = await GET(cronRequest({ authorization: 'Bearer s3cret' }));
+        const body = await response.json();
+
+        expect(response.status).toBe(200);
+        expect(body).toMatchObject({ success: true, skipped: true });
+        expect(mockRecordMetric).toHaveBeenCalledWith(
+            'retention_cron.skipped',
+            1,
+            expect.objectContaining({ reason: 'already_running' }),
+        );
+        expect(mockCaptureException).not.toHaveBeenCalled();
+    });
+
     it('surfaces a recorded purge failure as a 500 and alerts observability', async () => {
         // The SQL function records the failure and returns it rather than
         // raising, so a non-succeeded status must not be reported as success.

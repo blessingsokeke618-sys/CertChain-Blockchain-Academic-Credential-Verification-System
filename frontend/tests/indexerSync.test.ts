@@ -142,16 +142,21 @@ describe('syncLedgerRange (#338)', () => {
         expect(handled).toEqual(['new']);
     });
 
-    it('throws on a cursorless page with events and processes nothing from it', async () => {
+    it('processes a cursorless final page once and checkpoints its last event ledger', async () => {
         const handleEvent = vi.fn(async () => {});
-        await expect(
-            syncLedgerRange<Ev>({
-                startLedger: 1, endLedger: 10, maxPages: 10,
-                fetchPage: async () => ({ events: [{ ledger: 2, id: 'x' }] }),
-                handleEvent,
-            }),
-        ).rejects.toThrow(/without a cursor/);
-        expect(handleEvent).not.toHaveBeenCalled();
+        const fetchPage = vi.fn(async () => ({
+            events: [{ ledger: 7, id: 'final' }],
+        }));
+        const result = await syncLedgerRange<Ev>({
+            startLedger: 1, endLedger: 10, maxPages: 10,
+            fetchPage,
+            handleEvent,
+        });
+
+        expect(fetchPage).toHaveBeenCalledTimes(1);
+        expect(handleEvent).toHaveBeenCalledTimes(1);
+        expect(result.processed).toBe(1);
+        expect(result.lastCompleteLedger).toBe(7);
     });
 
     it('throws on a repeated cursor instead of replaying the same page', async () => {

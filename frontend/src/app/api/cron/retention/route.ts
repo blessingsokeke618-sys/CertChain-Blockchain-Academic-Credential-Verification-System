@@ -6,8 +6,9 @@ import { captureException, recordMetric, structuredLog } from '@/lib/debug';
 export const dynamic = 'force-dynamic';
 
 interface RetentionPurgeResult {
-    status: 'succeeded' | 'failed';
-    runId: string;
+    status: 'succeeded' | 'failed' | 'skipped';
+    runId?: string;
+    reason?: string;
     rowsDeleted?: number;
     verificationLogs?: number;
     contactMessages?: number;
@@ -20,8 +21,7 @@ interface RetentionPurgeResult {
  * published at /legal/privacy.
  *
  * Scheduled by Vercel Cron (see `vercel.json`) at 03:00 UTC. The database
- * function it calls is the same one pg_cron runs where that extension is
- * available, so both schedulers produce identical, recorded outcomes.
+ * function uses an advisory lock to make overlapping invocations harmless.
  *
  * GET, because that is the method Vercel Cron issues.
  */
@@ -50,6 +50,17 @@ export async function GET(request: NextRequest) {
         // raising — re-raising would roll the failure record back. Surface it
         // as a 500 so the scheduler reports the run as failed, and emit an
         // alert through the observability pipeline.
+        if (result?.status === 'skipped') {
+            structuredLog('WARN', 'Retention purge skipped because another run is active', requestId, {
+                reason: result.reason,
+            });
+            await recordMetric('retention_cron.skipped', 1, {
+                requestId,
+                reason: result.reason ?? 'already_running',
+            });
+            return NextResponse.json({ success: true, skipped: true, reason: result.reason });
+        }
+
         if (!result || result.status !== 'succeeded') {
             const errorMessage = result?.error ?? 'Retention purge failed';
             structuredLog('ERROR', 'Retention purge failed', requestId, {
