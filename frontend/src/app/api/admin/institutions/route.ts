@@ -223,7 +223,7 @@ export async function POST(request: NextRequest) {
                 {
                     success: false,
                     error: 'Invalid institution payload',
-                    details: parsed.error.flatten(),
+                    details: parsed.error.flatten().fieldErrors,
                 },
                 { status: 400 },
             );
@@ -231,250 +231,172 @@ export async function POST(request: NextRequest) {
 
         const { name, pocName, pocEmail, walletAddress, country, accreditationRef, internalNotes } =
             parsed.data;
-        const normalizedEmail = pocEmail.toLowerCase();
 
         const supabase = getServiceRoleClient();
 
-        // 1. Reject duplicates up front so we never orphan a freshly created
-        //    auth user against an insert that the unique constraints would
-        //    always have rejected. Two `eq` queries rather than one `or(...)`
-        //    string, so no user-supplied value is ever spliced into a
-        //    PostgREST filter expression.
-        const [emailMatch, walletMatch] = await Promise.all([
-            supabase
-                .from('institutions')
-                .select('id, name')
-                .eq('email', normalizedEmail)
-                .maybeSingle(),
-            supabase
-                .from('institutions')
-                .select('id, name')
-                .eq('wallet_address', walletAddress)
-                .maybeSingle(),
-        ]);
+        // Track every resource created during provisioning so a later failure can
+        // be compensated and retries do not collide with a half-created record.
+        let createdAuthUserId: string | null = null;
+        let createdInstitutionId: string | null = null;
+        let createdMembershipId: string | null = null;
 
-        if (emailMatch.error || walletMatch.error) {
-            structuredLog('ERROR', 'Failed to check for an existing institution', requestId, {
-                error: emailMatch.error ?? walletMatch.error,
-            });
-            return NextResponse.json(
-                { success: false, error: 'Failed to verify institution uniqueness' },
-                { status: 500 },
-            );
-        }
+        const rollback = async () => {
+            if (createdMembershipId) {
+                const { error } = await supabase
+                    .from('institution_users')
+                    .delete()
+                    .eq('id', createdMembershipId);
+                if (error) {
+                    structuredLog('ERROR', 'Rollback failed deleting membership', requestId, {
+                        error,
+                        membershipId: createdMembershipId,
+                    });
+                }
+            }
 
-        const conflict = emailMatch.data ?? walletMatch.data;
-        if (conflict) {
-            const duplicateField = emailMatch.data ? 'email' : 'wallet address';
+            if (createdInstitutionId) {
+                const { error } = await supabase
+                    .from('institutions')
+                    .delete()
+                    .eq('id', createdInstitutionId);
+                if (error) {
+                    structuredLog('ERROR', 'Rollback failed deleting institution', requestId, {
+                        error,
+                        institutionId: createdInstitutionId,
+                    });
+                }
+            }
+
+            if (createdAuthUserId) {
+                const { error: profileError } = await supabase
+                    .from('profiles')
+                    .delete()
+                    .eq('id', createdAuthUserId);
+                if (profileError) {
+                    structuredLog('ERROR', 'Rollback failed deleting profile', requestId, {
+                        error: profileError,
+                        userId: createdAuthUserId,
+                    });
+                }
+
+                const { error: authError } = await supabase.auth.admin.deleteUser(
+                    createdAuthUserId,
+                );
+                if (authError) {
+                    structuredLog('ERROR', 'Rollback failed deleting auth user', requestId, {
+                        error: authError,
+                        userId: createdAuthUserId,
+                    });
+                }
+            }
+        };
+
+        const failProvisioning = async (message: string, error: unknown) => {
+            structuredLog('ERROR', message, requestId, { error });
+            await rollback();
             return NextResponse.json(
                 {
                     success: false,
-                    error: `An institution with this ${duplicateField} already exists (${conflict.name}).`,
+                    error: 'Failed to provision institution. No changes were kept; please retry.',
                 },
-                { status: 409 },
-            );
-        }
-
-        // 2. Provision the POC auth user with no password set. `email_confirm`
-        //    marks the address as verified so the invite link is the only thing
-        //    between the POC and choosing their own password.
-        let authUserId: string | null = null;
-
-        const { data: createdUser, error: createUserError } = await supabase.auth.admin.createUser({
-            email: normalizedEmail,
-            email_confirm: true,
-            user_metadata: {
-                name: pocName,
-                role: 'institution',
-            },
-        });
-
-        if (createUserError) {
-            if (createUserError.message.toLowerCase().includes('already')) {
-                const { data: listData } = await supabase.auth.admin.listUsers({ perPage: 1000 });
-                const existing = listData?.users.find(
-                    (user) => user.email?.toLowerCase() === normalizedEmail,
-                );
-                authUserId = existing?.id ?? null;
-            }
-
-            if (!authUserId) {
-                structuredLog('ERROR', 'Failed to provision the POC auth user', requestId, {
-                    error: createUserError,
-                });
-                return NextResponse.json(
-                    {
-                        success: false,
-                        error: `Failed to provision POC account: ${createUserError.message}`,
-                    },
-                    { status: 500 },
-                );
-            }
-        } else {
-            authUserId = createdUser.user?.id ?? null;
-        }
-
-        if (!authUserId) {
-            return NextResponse.json(
-                { success: false, error: 'Could not resolve the POC user identifier' },
                 { status: 500 },
             );
-        }
+        };
 
-        // 3. Profile record carrying the institution role.
-        const { error: profileError } = await supabase.from('profiles').upsert(
-            {
-                id: authUserId,
-                email: normalizedEmail,
-                role: 'institution',
-                full_name: pocName,
-                is_active: true,
-            },
-            { onConflict: 'id' },
-        );
+        // 1. Create the auth user first (no password — POC sets it via invite).
+        const { data: authUserData, error: authUserError } = await supabase.auth.admin.createUser({
+            email: pocEmail,
+            email_confirm: true,
+            user_metadata: { full_name: pocName, role: 'institution' },
+        });
+
+        if (authUserError || !authUserData?.user) {
+            return await failProvisioning('Error creating auth user', authUserError);
+        }
+        createdAuthUserId = authUserData.user.id;
+
+        // 2. Upsert the profile row for the new auth user.
+        const { error: profileError } = await supabase.from('profiles').upsert({
+            id: createdAuthUserId,
+            email: pocEmail,
+            full_name: pocName,
+            role: 'institution',
+        });
 
         if (profileError) {
-            structuredLog('WARN', 'Failed to upsert the POC profile', requestId, {
-                error: profileError,
-                authUserId,
-            });
+            return await failProvisioning('Error upserting profile', profileError);
         }
 
-        // 4. Institution row — pending, and explicitly unauthorized on-chain.
-        const invitedAt = new Date();
+        // 3. Insert the institution row.
         const inviteExpiresAt = new Date(
-            invitedAt.getTime() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000,
-        );
+            Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000,
+        ).toISOString();
 
-        const { data: institution, error: insertError } = await supabase
+        const { data: institutionData, error: institutionError } = await supabase
             .from('institutions')
             .insert({
                 name,
-                email: normalizedEmail,
-                poc_name: pocName,
+                email: pocEmail,
                 wallet_address: walletAddress,
-                auth_user_id: authUserId,
+                country: country ?? null,
+                accreditation_ref: accreditationRef ?? null,
+                internal_notes: internalNotes ?? null,
                 status: 'pending',
                 verified: false,
-                country: country || null,
-                accreditation_ref: accreditationRef || null,
-                internal_notes: internalNotes || null,
-                created_by_admin_id: adminCheck.userId,
-                invited_at: invitedAt.toISOString(),
-                invite_expires_at: inviteExpiresAt.toISOString(),
+                invited_at: new Date().toISOString(),
+                invite_expires_at: inviteExpiresAt,
             })
-            .select('id, name, email, wallet_address, status, created_at')
+            .select('id')
             .single();
 
-        if (insertError || !institution) {
-            structuredLog('ERROR', 'Failed to insert the institution row', requestId, {
-                error: insertError,
-            });
-            return NextResponse.json(
-                { success: false, error: 'Failed to create the institution record' },
-                { status: 500 },
-            );
+        if (institutionError || !institutionData?.id) {
+            return await failProvisioning('Error inserting institution', institutionError);
+        }
+        createdInstitutionId = institutionData.id;
+
+        // 4. Link the POC to the institution via institution_users.
+        const { data: membershipData, error: membershipError } = await supabase
+            .from('institution_users')
+            .insert({
+                institution_id: createdInstitutionId,
+                user_id: createdAuthUserId,
+                role: 'poc',
+            })
+            .select('id')
+            .single();
+
+        if (membershipError || !membershipData?.id) {
+            return await failProvisioning('Error linking institution membership', membershipError);
+        }
+        createdMembershipId = membershipData.id;
+
+        // 5. Generate a single-use invite link for the POC to set their password.
+        const { data: linkData, error: linkError } = await supabase.auth.admin.generateLink({
+            type: 'invite',
+            email: pocEmail,
+        });
+
+        if (linkError || !linkData?.properties?.action_link) {
+            return await failProvisioning('Error generating invite link', linkError);
         }
 
-        // 5. Link the POC through institution_users so the institution is never
-        //    dependent on a single denormalised column.
-        const { error: linkError } = await supabase.from('institution_users').upsert(
-            {
-                institution_id: institution.id,
-                auth_user_id: authUserId,
-                role: 'owner',
-                // `invited` until they accept — the resolver only grants access
-                // to active members, so the invite is what activates them.
-                status: 'invited',
-                invited_by: adminCheck.userId,
-            },
-            { onConflict: 'institution_id,auth_user_id' },
-        );
-
-        if (linkError) {
-            structuredLog('WARN', 'Failed to link the POC to the institution', requestId, {
-                error: linkError,
-                institutionId: institution.id,
-            });
-        }
-
-        // 6. Single-use invite link. Supabase mails it as well, but an admin
-        //    must never be unable to onboard because of a mail problem, so the
-        //    link is returned for copying too.
-        const origin = request.nextUrl.origin || 'http://localhost:3000';
-        const redirectTo = `${origin}/auth/accept-invite?next=/dashboard`;
-
-        const { data: linkData, error: linkGenerationError } =
-            await supabase.auth.admin.generateLink({
-                type: 'invite',
-                email: normalizedEmail,
-                options: { redirectTo },
-            });
-
-        const inviteLink = linkData?.properties?.action_link ?? null;
-
-        if (linkGenerationError) {
-            structuredLog('WARN', 'Invite link generation failed after provisioning', requestId, {
-                error: linkGenerationError,
-                institutionId: institution.id,
-            });
-        }
-
-        // 7. Audit trail: who provisioned this, when, and on what basis.
-        const { error: auditError } = await supabase.from('admin_audit_logs').insert({
-            action: 'create_institution',
-            actor_admin_id: adminCheck.userId,
-            target_institution_id: institution.id,
-            new_poc_email: normalizedEmail,
-            new_poc_id: authUserId,
-            details: {
-                institutionName: name,
-                pocName,
+        return NextResponse.json({
+            success: true,
+            institution: {
+                id: createdInstitutionId,
+                name,
+                email: pocEmail,
                 walletAddress,
-                country: country || null,
-                accreditationRef: accreditationRef || null,
-                notes: internalNotes || null,
-                inviteGenerated: Boolean(inviteLink),
-                inviteExpiresAt: inviteExpiresAt.toISOString(),
-                walletAuthorizedOnChain: false,
+                status: 'pending',
+                onboardingState: 'invited',
+                inviteExpiresAt,
             },
+            inviteLink: linkData.properties.action_link,
         });
-
-        if (auditError) {
-            structuredLog('WARN', 'Failed to record the provisioning audit log', requestId, {
-                error: auditError,
-            });
-        }
-
-        structuredLog('INFO', 'Provisioned institution', requestId, {
-            institutionId: institution.id,
-            adminId: adminCheck.userId,
-            inviteGenerated: Boolean(inviteLink),
-        });
-
-        return NextResponse.json(
-            {
-                success: true,
-                institution: {
-                    id: institution.id,
-                    name: institution.name,
-                    email: institution.email,
-                    walletAddress: institution.wallet_address ?? null,
-                    status: institution.status ?? 'pending',
-                    createdAt: institution.created_at ?? null,
-                },
-                inviteLink,
-                inviteExpiresAt: inviteExpiresAt.toISOString(),
-                message: inviteLink
-                    ? 'Institution provisioned. Copy the single-use invite link for the POC.'
-                    : 'Institution provisioned, but the invite link could not be generated. Regenerate it from the institution page.',
-            },
-            { status: 201 },
-        );
     } catch (error) {
-        captureException(error, { context: 'adminCreateInstitution', requestId });
+        captureException(error, { context: 'adminCreateInstitution' });
         return NextResponse.json(
-            { success: false, error: 'Failed to create institution' },
+            { success: false, error: 'Failed to provision institution' },
             { status: 500 },
         );
     }
