@@ -33,14 +33,54 @@ const INSTITUTION_APIKEYS_DELETE_QUOTA = {
     prefix: 'institution-apikeys-delete-user',
 } as const;
 
+const INSTITUTION_APIKEYS_GET_IP_LIMIT = {
+    windowSeconds: 60,
+    maxRequests: 60,
+    prefix: 'institution-apikeys-get-ip',
+} as const;
+
 const API_KEY_NAME_MAX_LENGTH = 100;
+
+const API_KEY_WRITE_ROLES = new Set(['owner', 'admin']);
 
 function generateRandomKey() {
     return 'sk_acredia_' + randomBytes(24).toString('base64url');
 }
 
+async function requireApiKeyWriteRole(
+    request: NextRequest,
+    institutionId: string,
+): Promise<{ ok: true } | { ok: false; response: NextResponse }> {
+    const supabase = getServiceRoleClient();
+    const { data: membership, error } = await supabase
+        .from('institution_members')
+        .select('role')
+        .eq('institution_id', institutionId)
+        .eq('user_id', request.headers.get('x-user-id') ?? '')
+        .maybeSingle();
+
+    if (error) {
+        throw error;
+    }
+
+    if (!membership || !API_KEY_WRITE_ROLES.has(membership.role)) {
+        return {
+            ok: false,
+            response: NextResponse.json(
+                { success: false, error: 'Forbidden: owner or admin role required' },
+                { status: 403 },
+            ),
+        };
+    }
+
+    return { ok: true };
+}
+
 export async function GET(request: NextRequest) {
     try {
+        const ipRateLimitResponse = await enforceRateLimit(request, INSTITUTION_APIKEYS_GET_IP_LIMIT);
+        if (ipRateLimitResponse) return ipRateLimitResponse;
+
         const auth = await requireInstitutionRequest(request);
         if (!auth.ok) {
             return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
@@ -51,6 +91,9 @@ export async function GET(request: NextRequest) {
                 { status: 404 },
             );
         }
+
+        const roleCheck = await requireApiKeyWriteRole(request, auth.institutionId);
+        if (!roleCheck.ok) return roleCheck.response;
 
         const supabase = getServiceRoleClient();
         const { data: apiKeys, error } = await supabase
@@ -85,6 +128,9 @@ export async function POST(request: NextRequest) {
                 { status: 404 },
             );
         }
+
+        const roleCheck = await requireApiKeyWriteRole(request, auth.institutionId);
+        if (!roleCheck.ok) return roleCheck.response;
 
         const quotaRateLimitResponse = await enforceRateLimit(request, {
             ...INSTITUTION_APIKEYS_CREATE_QUOTA,
@@ -150,6 +196,9 @@ export async function DELETE(request: NextRequest) {
                 { status: 404 },
             );
         }
+
+        const roleCheck = await requireApiKeyWriteRole(request, auth.institutionId);
+        if (!roleCheck.ok) return roleCheck.response;
 
         const quotaRateLimitResponse = await enforceRateLimit(request, {
             ...INSTITUTION_APIKEYS_DELETE_QUOTA,
