@@ -8,6 +8,7 @@
  *   - Soroban RPC (reads get_contract_info from the live contract)
  *   - Supabase (SELECT 1 against the public schema)
  *   - IPFS gateway (HEAD request against a known pin)
+ *   - Distributed rate limiter (Upstash Redis, when configured)
  *
  * The overall HTTP status is:
  *   200  all dependencies healthy
@@ -27,6 +28,11 @@
  * The contract info read doubles as a liveness probe for the contract itself:
  * if the Soroban RPC is reachable and `get_contract_info` returns the expected
  * name and version, the contract is alive and correctly configured.
+ *
+ * The rate limiter probe surfaces distributed rate limiting outage state
+ * (Issue #254): on mainnet a Redis outage makes sensitive endpoints fail
+ * closed, so operators need to see it here rather than discovering it from
+ * 503s.
  */
 
 import { NextResponse } from 'next/server';
@@ -41,6 +47,7 @@ import {
 } from '@stellar/stellar-sdk';
 import { runtimeConfig } from '@/lib/runtimeConfig';
 import { healthCacheTtlMs, healthProbeCache } from '@/lib/healthCache';
+import { getRateLimiterHealth } from '@/lib/rateLimit';
 
 /** Maximum ms to wait for each dependency probe before timing out. */
 const PROBE_TIMEOUT_MS = 8_000;
@@ -63,6 +70,7 @@ interface HealthResponse {
         sorobanRpc: DependencyResult;
         supabase: DependencyResult;
         ipfsGateway: DependencyResult;
+        rateLimiter: DependencyResult;
     };
     cache: {
         hit: boolean;
@@ -242,64 +250,116 @@ async function probeIpfsGateway(): Promise<DependencyResult> {
     }
 }
 
+/**
+ * Reports distributed rate limiter state without issuing an outbound probe:
+ * the limiter records its own outage state when Redis calls fail, so this is
+ * a cheap read of in-process state.
+ */
+async function probeRateLimiter(): Promise<DependencyResult> {
+    const start = Date.now();
+
+    try {
+        const health = getRateLimiterHealth();
+        const latencyMs = Date.now() - start;
+
+        if (health.mode === 'memory') {
+            return {
+                status: 'degraded',
+                latencyMs,
+                detail: health.detail ?? 'Distributed rate limiting not configured; using per-instance memory',
+            };
+        }
+
+        if (health.outage) {
+            return {
+                status: 'unreachable',
+                latencyMs,
+                detail: health.detail ?? 'Distributed rate limiter unavailable',
+            };
+        }
+
+        return {
+            status: 'healthy',
+            latencyMs,
+            detail: health.detail ?? 'Distributed rate limiter reachable',
+        };
+    } catch (error) {
+        return {
+            status: 'degraded',
+            latencyMs: Date.now() - start,
+            detail: error instanceof Error ? error.message : String(error),
+        };
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Route handler
+// Aggregation
 // ---------------------------------------------------------------------------
 
-async function runProbes(): Promise<{ httpStatus: number; body: ProbedHealth }> {
-    const [sorobanRpc, supabase, ipfsGateway] = await Promise.all([
+function aggregateStatus(deps: HealthResponse['dependencies']): HealthResponse['status'] {
+    const results = Object.values(deps);
+    const unreachable = results.filter((r) => r.status === 'unreachable').length;
+    const degraded = results.filter((r) => r.status === 'degraded').length;
+
+    if (unreachable === results.length) return 'unhealthy';
+    if (unreachable > 0 || degraded > 0) return 'degraded';
+    return 'healthy';
+}
+
+async function runProbes(): Promise<ProbedHealth> {
+    const [sorobanRpc, supabase, ipfsGateway, rateLimiter] = await Promise.all([
         probeSorobanRpc(),
         probeSupabase(),
         probeIpfsGateway(),
+        probeRateLimiter(),
     ]);
 
-    const statuses = [sorobanRpc.status, supabase.status, ipfsGateway.status];
-    const allHealthy = statuses.every((s) => s === 'healthy');
-    const allUnreachable = statuses.every((s) => s === 'unreachable');
+    const dependencies = { sorobanRpc, supabase, ipfsGateway, rateLimiter };
 
-    const overallStatus: HealthResponse['status'] = allHealthy
-        ? 'healthy'
-        : allUnreachable
-          ? 'unhealthy'
-          : 'degraded';
-
-    const httpStatus = allHealthy ? 200 : allUnreachable ? 503 : 207;
-
-    const body: ProbedHealth = {
-        status: overallStatus,
+    return {
+        status: aggregateStatus(dependencies),
         timestamp: new Date().toISOString(),
-        network: runtimeConfig.stellar.networkName,
+        network: runtimeConfig.stellar.network,
         contractId: runtimeConfig.contracts.CREDENTIAL_NFT,
-        dependencies: { sorobanRpc, supabase, ipfsGateway },
+        dependencies,
     };
-
-    return { httpStatus, body };
 }
 
-export async function GET(): Promise<NextResponse<HealthResponse>> {
-    const ttlMs = healthCacheTtlMs();
-    const { value, hit, ageMs } = await healthProbeCache.get(runProbes, ttlMs);
-    const probed = value.body as ProbedHealth;
+// ---------------------------------------------------------------------------
+// Handler
+// ---------------------------------------------------------------------------
 
-    const ttlSeconds = Math.floor(ttlMs / 1000);
-    const ageSeconds = Math.floor(ageMs / 1000);
+export async function GET() {
+    const ttlMs = healthCacheTtlMs();
+    const cached = healthProbeCache.get<ProbedHealth>();
+
+    let probed: ProbedHealth;
+    let hit = false;
+    let ageSeconds = 0;
+
+    if (cached) {
+        probed = cached.value;
+        hit = true;
+        ageSeconds = Math.round(cached.ageMs / 1000);
+    } else {
+        probed = await healthProbeCache.run(() => runProbes());
+    }
+
     const body: HealthResponse = {
         ...probed,
-        cache: { hit, ageSeconds, ttlSeconds },
+        cache: {
+            hit,
+            ageSeconds,
+            ttlSeconds: Math.round(ttlMs / 1000),
+        },
     };
 
-    // Let shared caches serve the rest of this result's window as well. With
-    // the cache disabled (TTL 0) nothing downstream may store it either.
-    const remainingSeconds = Math.max(0, Math.ceil((ttlMs - ageMs) / 1000));
-    const cacheControl =
-        remainingSeconds > 0
-            ? `public, max-age=${remainingSeconds}, s-maxage=${remainingSeconds}`
-            : 'no-store';
+    const httpStatus = body.status === 'healthy' ? 200 : body.status === 'degraded' ? 207 : 503;
 
     return NextResponse.json(body, {
-        status: value.httpStatus,
+        status: httpStatus,
         headers: {
-            'Cache-Control': cacheControl,
+            'Cache-Control': `public, max-age=${Math.round(ttlMs / 1000)}`,
             'X-Health-Cache': hit ? 'HIT' : 'MISS',
         },
     });
