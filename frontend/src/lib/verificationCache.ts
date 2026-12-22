@@ -25,6 +25,13 @@ import type { IntegrityResult } from '@/app/api/verify/[token]/route';
 /** On-chain credential data and IPFS integrity are immutable once written. */
 const IMMUTABLE_TTL_SECONDS = 4 * 60 * 60; // 4 hours
 
+/**
+ * Transient IPFS unavailability must not be pinned as an immutable result
+ * (Issue #242). Keep a short negative TTL so a recovered gateway is picked up
+ * quickly instead of waiting the full immutable window.
+ */
+const UNAVAILABLE_TTL_SECONDS = 60;
+
 /** Revocation can change — keep the stale window short. */
 const REVOCATION_TTL_SECONDS = 45;
 
@@ -135,13 +142,40 @@ export async function getCachedImmutableData(
 }
 
 /**
- * Stores the immutable verification data for `tokenId` with a long TTL.
+ * Stores the immutable verification data for `tokenId`.
+ *
+ * Only `match`/`mismatch` integrity results are truly immutable and get the
+ * long TTL. Transient `unavailable` results (gateway/network failures) are
+ * stored with a short negative TTL so a recovered gateway produces a fresh
+ * result quickly (Issue #242). Results whose `cidResolved` is not true are
+ * never persisted as immutable.
+ *
  * Never throws — a write failure is silently ignored.
  */
 export async function setCachedImmutableData(
     tokenId: string,
     data: CachedImmutableData,
 ): Promise<void> {
+    const status = data.integrity?.status;
+
+    if (status === 'unavailable') {
+        await redisSet(
+            immutableKey(tokenId),
+            JSON.stringify(data),
+            UNAVAILABLE_TTL_SECONDS,
+        );
+        recordMetric('verification.cache.write', 1, {
+            kind: 'immutable',
+            tokenId,
+            transient: true,
+        });
+        return;
+    }
+
+    // Only persist immutable results once the CID actually resolved.
+    if (status !== 'match' && status !== 'mismatch') return;
+    if (data.integrity.cidResolved !== true) return;
+
     await redisSet(immutableKey(tokenId), JSON.stringify(data), IMMUTABLE_TTL_SECONDS);
     recordMetric('verification.cache.write', 1, { kind: 'immutable', tokenId });
 }

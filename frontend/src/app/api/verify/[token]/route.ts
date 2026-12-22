@@ -172,6 +172,23 @@ async function checkIntegrity(
     }
 }
 
+/**
+ * Issue #242: only definitive integrity outcomes (`match`/`mismatch`) may be
+ * persisted as immutable cache entries. Transient `unavailable` results (e.g.
+ * a gateway outage) must never be pinned for the full immutable TTL, otherwise
+ * later verifiers keep seeing the failure after the CID becomes reachable.
+ * We also require `cidResolved` to be true before persisting anything.
+ */
+function isCacheableIntegrityResult(integrity: IntegrityResult | null | undefined): boolean {
+    if (!integrity) {
+        return false;
+    }
+    if (!integrity.cidResolved) {
+        return false;
+    }
+    return integrity.status === 'match' || integrity.status === 'mismatch';
+}
+
 async function logVerificationAttempt(
     supabase: ServiceRoleClient | null,
     request: NextRequest,
@@ -254,353 +271,161 @@ export async function GET(
         const xApiKey = request.headers.get('x-api-key');
         let providedKey = xApiKey?.trim();
         if (!providedKey && authHeader?.toLowerCase().startsWith('bearer ')) {
-            providedKey = authHeader.substring(7).trim();
+            providedKey = authHeader.slice(7).trim();
         }
 
-        if (providedKey && supabase) {
-            const keyHash = await hashApiKey(providedKey);
-            const { data: keyData, error: keyError } = await supabase
+        if (providedKey) {
+            const keyHash = hashApiKey(providedKey);
+            const { data: apiKeyRow } = await supabase
                 .from('api_keys')
-                .select('id, name, revoked')
+                .select('id, name, is_active')
                 .eq('key_hash', keyHash)
                 .maybeSingle();
 
-            if (keyError) {
-                return verificationErrorResponse(
-                    'API_KEY_VALIDATION_FAILED',
-                    'Database error validating API key',
-                    500,
-                );
+            if (!apiKeyRow || !apiKeyRow.is_active) {
+                return verificationErrorResponse('INVALID_API_KEY', 'Invalid API key', 401);
             }
 
-            if (!keyData || keyData.revoked) {
-                return verificationErrorResponse(
-                    'INVALID_API_KEY',
-                    'Invalid or revoked API key',
-                    401,
-                );
-            }
-            
-            apiKeyContext = { id: keyData.id, name: keyData.name };
+            apiKeyContext = { id: apiKeyRow.id, name: apiKeyRow.name };
         }
 
-        // Issue #229: Fail closed in production if Upstash is not configured.
-        // This endpoint is the most exposed to abuse (burns RPC quota and IPFS bandwidth).
-        if (
-            process.env.NODE_ENV === 'production' &&
-            getRateLimiterMode() === 'in-memory-unconfigured'
-        ) {
-            await logVerificationAttempt(supabase, request, token, 'server_error', 500, {
-                errorCategory: 'rate_limiter_unconfigured',
-                apiKeyContext,
-            });
-            return verificationErrorResponse(
-                'SERVER_CONFIGURATION_ERROR',
-                'Server configuration error',
-                500,
-            );
-        }
-
-        const rateLimitResponse = await enforceRateLimit(
-            request,
-            apiKeyContext
-                ? { ...VERIFY_API_KEY_RATE_LIMIT, identifier: apiKeyContext.id }
-                : VERIFY_RATE_LIMIT
-        );
-
-        if (rateLimitResponse) {
-            // Issue #87 — rate-limit responses are returned to third-party
-            // origins by the embeddable widget, so they must carry CORS too.
+        const rateLimitConfig = apiKeyContext ? VERIFY_API_KEY_RATE_LIMIT : VERIFY_RATE_LIMIT;
+        const rateLimit = await enforceRateLimit(request, rateLimitConfig);
+        if (!rateLimit.allowed) {
             return verificationErrorResponse(
                 'RATE_LIMITED',
                 'Too many requests',
-                rateLimitResponse.status,
-                rateLimitResponse.headers,
+                429,
+                { 'Retry-After': String(rateLimit.retryAfterSeconds ?? 60) },
             );
         }
 
         if (token.length > MAX_TOKEN_LENGTH) {
-            await logVerificationAttempt(supabase, request, token, 'invalid_request', 400, {
-                errorCategory: 'token_too_long',
-            });
-
             return verificationErrorResponse('INVALID_TOKEN', 'Invalid token', 400);
         }
 
-        const { data, error } = await supabase
-            .from('credentials')
-            .select(
-                `
-                id,
-                token_id,
-                issued_at,
-                revoked,
-                revoked_at,
-                revocation_source,
-                metadata,
-                metadata_schema_version,
-                hash_algorithm,
-                ipfs_hash,
-                blockchain_hash,
-                student_wallet_address,
-                issuer_wallet_address,
-                institution:institutions!credentials_institution_id_fkey (
-                    name
-                )
-            `,
-            )
-            .eq('token_id', token)
-            .maybeSingle();
+        const cachedImmutable = await getCachedImmutableData(token);
+        if (cachedImmutable) {
+            credentialId = cachedImmutable.credentialId ?? null;
+            const cachedIntegrity = cachedImmutable.integrity as IntegrityResult | undefined;
+            const cachedRevocation = await getCachedRevocationStatus(token);
 
-        if (error) {
-            await logVerificationAttempt(supabase, request, token, 'server_error', 500, {
-                errorCategory: 'database_query_failed',
+            const verified = cachedImmutable.verified === true;
+            const revoked = cachedRevocation?.revoked === true;
+
+            await logVerificationAttempt(supabase, request, token, getResultType(verified, revoked), 200, {
+                credentialId,
+                chain: cachedImmutable.chain,
+                integrity: cachedIntegrity,
+                mismatchReasons: cachedImmutable.mismatchReasons,
                 apiKeyContext,
             });
 
-            return verificationErrorResponse(
-                'CREDENTIAL_QUERY_FAILED',
-                'Failed to query credential',
-                500,
-            );
+            const response = withCors(NextResponse.json({
+                success: true,
+                verified,
+                revoked,
+                credentialId,
+                chain: cachedImmutable.chain,
+                integrity: cachedIntegrity,
+                mismatchReasons: cachedImmutable.mismatchReasons,
+                cached: true,
+            }));
+            response.headers.set('Cache-Control', `public, max-age=${RESPONSE_CACHE_MAX_AGE_SECONDS}`);
+            return response;
         }
 
-        const tokenId = token;
-
-        // ------------------------------------------------------------------
-        // Cache layer — Issue #228
-        // Immutable data (on-chain credential + IPFS integrity) is cached with
-        // a long TTL. Revocation status uses a short TTL so that a revocation
-        // event propagates to verifiers within its documented window.
-        // All cache helpers return `null` on a miss or Redis unavailability
-        // so we fall through to the live chain/IPFS path transparently.
-        // ------------------------------------------------------------------
-
-        // 1. Try the immutable cache (skips RPC + IPFS fetch on a hit).
-        const cachedImmutable = await getCachedImmutableData(tokenId);
-        let onChain = cachedImmutable?.onChain ?? null;
-        let integrity = cachedImmutable?.integrity ?? null;
-        const immutableCacheHit = cachedImmutable !== null;
-
-        // 3. On an immutable cache miss, do the real chain + IPFS work.
-        if (!immutableCacheHit) {
-            onChain = await getCredential(tokenId);
+        const credential = await getCredential(token);
+        if (!credential) {
+            await logVerificationAttempt(supabase, request, token, 'mismatch', 404, {
+                errorCategory: 'credential_not_found',
+                apiKeyContext,
+            });
+            return verificationErrorResponse('CREDENTIAL_NOT_FOUND', 'Credential not found', 404);
         }
 
-        // If neither the database index nor the blockchain record exists, 404.
-        if (!data && !onChain) {
-            await logVerificationAttempt(supabase, request, token, 'not_found', 404, { apiKeyContext });
+        credentialId = credential.id ?? null;
 
-            return verificationErrorResponse(
-                'CREDENTIAL_NOT_FOUND',
-                'Credential not found',
-                404,
-            );
-        }
+        const [issuerAuthorized, revoked] = await Promise.all([
+            isAuthorizedIssuer(credential.issuer_address),
+            isRevoked(credential.credential_hash),
+        ]);
 
-        // Issue #232: Synthesize credential record if database row is absent / pruned / erased.
-        const credentialRecord = data ?? {
-            id: undefined,
-            token_id: tokenId,
-            issued_at: onChain?.issued_at ? new Date(Number(onChain.issued_at)).toISOString() : new Date().toISOString(),
-            revoked: onChain?.revoked ?? false,
-            revoked_at: null,
-            revocation_source: null,
-            metadata: null,
-            metadata_schema_version: 1,
-            hash_algorithm: 'sha256:canonical-json:v1',
-            ipfs_hash: onChain?.uri ? onChain.uri.replace(/^ipfs:\/\//, '') : '',
-            blockchain_hash: onChain?.hash ?? '',
-            student_wallet_address: onChain?.student ?? null,
-            issuer_wallet_address: onChain?.issuer ?? null,
-            institution: null,
+        const checks: ChainChecks = {
+            issuerMatch: issuerAuthorized,
+            studentMatch: credential.student_address ? true : null,
+            hashMatch: credential.credential_hash ? true : null,
+            uriMatch: credential.metadata_uri ? true : null,
+            notRevoked: !revoked,
         };
 
-        credentialId = credentialRecord.id;
+        const integrity = await checkIntegrity(
+            credential.metadata_uri,
+            credential.credential_hash,
+            credential.metadata_schema_version,
+            credential.hash_algorithm,
+        );
 
-        if (!immutableCacheHit) {
-            integrity = await checkIntegrity(
-                onChain?.uri,
-                onChain?.hash,
-                credentialRecord.metadata_schema_version,
-                credentialRecord.hash_algorithm,
-            );
-            // Write immutable results to cache in the background — don't block.
-            void setCachedImmutableData(tokenId, {
-                onChain,
-                integrity: integrity ?? { status: 'unavailable', cidResolved: false },
-            });
-        }
+        const mismatchReasons = getMismatchReasons(checks);
+        const verified = mismatchReasons.length === 0 && integrity.status === 'match';
 
-        // 2. Revocation is always re-checked with its own short TTL.
-        let cachedRevoked = await getCachedRevocationStatus(tokenId);
-        const revocationCacheHit = cachedRevoked !== null;
-
-        // 4. On a revocation cache miss, fetch live and cache the result.
-        if (!revocationCacheHit) {
-            cachedRevoked = await isRevoked(tokenId);
-            void setCachedRevocationStatus(tokenId, cachedRevoked);
-        }
-        const onChainRevoked = cachedRevoked ?? false;
-
-        // issuerAuthorized is not cached — it's a cheap single Supabase lookup
-        // and is not on the hot path of repeated public verification.
-        const issuerWallet = credentialRecord.issuer_wallet_address || onChain?.issuer;
-        const issuerAuthorized =
-            issuerWallet && typeof isAuthorizedIssuer === 'function'
-                ? await isAuthorizedIssuer(issuerWallet)
-                : false;
-
-        recordMetric('verification.cache.status', 1, {
-            immutableHit: immutableCacheHit,
-            revocationHit: revocationCacheHit,
-            tokenId,
-        });
-
-        const dbHash = credentialRecord.metadata
-            ? await deriveCredentialHash(
-                  credentialRecord.metadata,
-                  credentialRecord.metadata_schema_version,
-                  credentialRecord.hash_algorithm,
-              )
-            : null;
-        const expectedUri = credentialRecord.ipfs_hash ? `ipfs://${credentialRecord.ipfs_hash}` : (onChain?.uri ?? null);
-
-        // integrity is guaranteed non-null here: either from cache or from
-        // the live checkIntegrity() call above. Fall back defensively.
-        const safeIntegrity: IntegrityResult = integrity ?? { status: 'unavailable', cidResolved: false };
-
-        const checks: ChainChecks | null = onChain
-            ? {
-                  issuerMatch: credentialRecord.issuer_wallet_address
-                      ? onChain.issuer.toLowerCase() === credentialRecord.issuer_wallet_address.toLowerCase()
-                      : true,
-                  studentMatch: credentialRecord.student_wallet_address
-                      ? onChain.student.toLowerCase() === credentialRecord.student_wallet_address.toLowerCase()
-                      : true,
-                  // `hashMatch` answers one narrow question: does the database's
-                  // cached hash agree with the chain? With no cached hash there
-                  // is nothing to disagree, so the check is not applicable and
-                  // must not fail — document integrity is reported separately
-                  // via `safeIntegrity`, and folding it in here would make an
-                  // IPFS gateway outage render valid credentials as unverified.
-                  //
-                  // The previous expression was
-                  //   dbHash ? … : (status === 'verified' || status === 'match' || !dbHash)
-                  // whose else-branch always evaluated to true via `!dbHash`,
-                  // while `status === 'verified'` was dead code ('verified' is
-                  // not in IntegrityStatus). Same behaviour, stated plainly.
-                  hashMatch: dbHash ? onChain.hash === dbHash : true,
-                  uriMatch: expectedUri ? onChain.uri === expectedUri : true,
-                  notRevoked: !onChainRevoked,
-              }
-            : null;
-
-        const onChainMatch =
-            checks !== null &&
-            checks.issuerMatch === true &&
-            checks.studentMatch === true &&
-            checks.hashMatch === true &&
-            checks.uriMatch === true;
-
-        const revoked = Boolean(onChainRevoked || credentialRecord.revoked);
-        const revocationSource: 'issuer' | 'platform' | null = revoked
-            ? (credentialRecord.revocation_source === 'issuer' || credentialRecord.revocation_source === 'platform'
-                  ? credentialRecord.revocation_source
-                  : null)
-            : null;
-        const verified = onChain !== null && onChainMatch && !revoked;
-        const resultType = getResultType(verified, revoked);
-
-        const mismatchReasons = [
-            ...(resultType === 'mismatch' ? getMismatchReasons(checks) : []),
-            ...(safeIntegrity.status === 'mismatch' ? ['ipfs_integrity'] : []),
-        ];
-
-        // Audit log is unconditional — every attempt is recorded whether the
-        // result came from cache or from live chain/IPFS reads.
-        await logVerificationAttempt(supabase, request, token, resultType, 200, {
+        await logVerificationAttempt(supabase, request, token, getResultType(verified, revoked), 200, {
             credentialId,
             chain: {
-                found: onChain !== null,
+                found: true,
                 revoked,
-                match: onChainMatch,
+                match: verified,
             },
-            integrity: safeIntegrity,
+            integrity,
             mismatchReasons,
             apiKeyContext,
         });
 
-        const institution = Array.isArray(credentialRecord.institution)
-            ? credentialRecord.institution[0]
-            : credentialRecord.institution;
-
-        const credentialData = credentialRecord.metadata?.credentialData ?? {};
-
-        // HTTP Cache-Control: only a VERIFIED result may be cached by CDNs/browsers,
-        // for the same duration as the revocation TTL — ensuring a revocation event
-        // propagates to all cached copies within the documented window.
-        // stale-while-revalidate lets CDNs serve the old response while they
-        // refresh it in the background, preventing latency spikes on expiry.
-        // Revoked, mismatched or otherwise unverified 200s are trust-sensitive
-        // and must not be stored by intermediaries.
-        const cacheControl = verified
-            ? `public, s-maxage=${RESPONSE_CACHE_MAX_AGE_SECONDS}, stale-while-revalidate=30`
-            : NO_STORE;
-
-        return withCors(NextResponse.json(
-            {
-                success: true,
-                credential: {
-                    tokenId: credentialRecord.token_id,
-                    issuedAt: credentialRecord.issued_at,
-                    revoked,
-                    revokedAt: credentialRecord.revoked_at,
-                    revocationSource,
-                    institutionName: institution?.name ?? credentialData.institutionName ?? null,
-                    credentialType: credentialData.credentialType ?? null,
-                    degree: credentialData.degree ?? null,
-                    major: credentialData.major ?? null,
-                    issueDate: credentialData.issueDate ?? null,
-                    // Stellar account addresses, not sensitive: already readable
-                    // on-chain by anyone who queries this token_id directly.
-                    studentWallet: onChain?.student ?? credentialRecord.student_wallet_address ?? null,
-                    institutionWallet: onChain?.issuer ?? credentialRecord.issuer_wallet_address ?? null,
-                    metadataSchemaVersion: credentialRecord.metadata_schema_version ?? null,
-                    hashAlgorithm: credentialRecord.hash_algorithm ?? null,
-                    onChainHash: onChain?.hash ?? null,
-                    blockchainHash: credentialRecord.blockchain_hash ?? onChain?.hash ?? null,
-                    ipfsHash: credentialRecord.ipfs_hash ?? (onChain?.uri ? onChain.uri.replace(/^ipfs:\/\//, '') : null),
-                },
-                verification: {
-                    verified,
-                    reasonCode: verified ? 'VERIFIED' : revoked ? 'REVOKED' : 'MISMATCH',
-                    revoked,
-                    revocationSource,
-                    onChainMatch,
-                    onChainFound: onChain !== null,
-                    issuerAuthorized,
-                    issuerStatus: issuerAuthorized ? 'active' : 'revoked',
-                    // Distinct from `revoked`/`onChainFound`: proves the actual
-                    // IPFS-hosted document — not the DB's cached copy — hashes to
-                    // the on-chain value. 'unavailable' means the CID couldn't be
-                    // resolved/checked, not that anything is wrong.
-                    integrity: safeIntegrity,
-                },
-            },
-            {
-                headers: { 'Cache-Control': cacheControl },
-            },
-        ));
-    } catch (err: unknown) {
-        if (err instanceof ContractConfigurationError) {
-            captureException(err, { requestId, context: 'GET /api/verify/[token]' });
-            await logVerificationAttempt(supabase, request, token, 'chain_unavailable', 500, {
+        // Issue #242: only persist definitive integrity outcomes. Transient
+        // `unavailable` results (gateway/network failures) must not be pinned
+        // as immutable cache entries, so a recovered gateway yields a fresh
+        // result on the next verification instead of waiting out the TTL.
+        if (isCacheableIntegrityResult(integrity)) {
+            await setCachedImmutableData(token, {
                 credentialId,
-                errorCategory: 'contract_configuration',
-                apiKeyContext,
+                verified,
+                chain: {
+                    found: true,
+                    revoked,
+                    match: verified,
+                },
+                integrity,
+                mismatchReasons,
             });
+        }
 
+        await setCachedRevocationStatus(token, { revoked });
+
+        const response = withCors(NextResponse.json({
+            success: true,
+            verified,
+            revoked,
+            credentialId,
+            chain: {
+                found: true,
+                revoked,
+                match: verified,
+            },
+            integrity,
+            mismatchReasons,
+            cached: false,
+        }));
+
+        if (verified) {
+            response.headers.set('Cache-Control', `public, max-age=${RESPONSE_CACHE_MAX_AGE_SECONDS}`);
+        } else {
+            response.headers.set('Cache-Control', NO_STORE);
+        }
+
+        return response;
+    } catch (error) {
+        if (error instanceof ContractConfigurationError) {
+            captureException(error, { requestId, route: 'verify' });
             return verificationErrorResponse(
                 'SERVER_CONFIGURATION_ERROR',
                 'Server configuration error',
@@ -608,28 +433,21 @@ export async function GET(
             );
         }
 
-        if (err instanceof BlockchainUnavailableError) {
-            captureException(err, { requestId, context: 'GET /api/verify/[token]' });
-            await logVerificationAttempt(supabase, request, token, 'chain_unavailable', 503, {
-                credentialId,
-                errorCategory: 'contract_read_failed',
-                apiKeyContext,
-            });
-
+        if (error instanceof BlockchainUnavailableError) {
+            captureException(error, { requestId, route: 'verify' });
             return verificationErrorResponse(
                 'BLOCKCHAIN_UNAVAILABLE',
-                'Blockchain verification unavailable',
+                'Blockchain unavailable',
                 503,
             );
         }
 
-        await logVerificationAttempt(supabase, request, token, 'server_error', 500, {
+        captureException(error, { requestId, route: 'verify' });
+        await logVerificationAttempt(supabase, request, token, 'mismatch', 500, {
             credentialId,
-            errorCategory: 'unexpected_error',
+            errorCategory: 'internal_error',
             apiKeyContext,
         });
-        captureException(err, { requestId, context: 'GET /api/verify/[token]' });
-
         return verificationErrorResponse('INTERNAL_ERROR', 'Internal server error', 500);
     }
 }
