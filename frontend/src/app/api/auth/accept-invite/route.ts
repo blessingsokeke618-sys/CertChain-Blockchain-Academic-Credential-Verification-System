@@ -85,6 +85,26 @@ export async function POST(request: NextRequest) {
             });
         }
 
+        // Reject expired invites before recording acceptance. The invite must
+        // be reissued by an admin rather than silently accepted after expiry.
+        if (institution.invite_expires_at) {
+            const expiresAtMs = Date.parse(institution.invite_expires_at);
+            if (!Number.isNaN(expiresAtMs) && expiresAtMs <= Date.now()) {
+                structuredLog('WARN', 'Rejected expired invite acceptance attempt', requestId, {
+                    institutionId: institution.id,
+                    inviteExpiresAt: institution.invite_expires_at,
+                });
+                return NextResponse.json(
+                    {
+                        success: false,
+                        code: 'INVITE_EXPIRED',
+                        error: 'This invitation has expired. Please request a new invite from your institution admin.',
+                    },
+                    { status: 410 },
+                );
+            }
+        }
+
         const acceptedAt = new Date().toISOString();
 
         const { error: updateError } = await supabase
