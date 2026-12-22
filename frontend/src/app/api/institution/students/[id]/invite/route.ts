@@ -146,7 +146,7 @@ export async function POST(
             }
 
             if (authUserId) {
-                await supabase.from('profiles').upsert(
+                const { error: profileError } = await supabase.from('profiles').upsert(
                     {
                         id: authUserId,
                         email: student.email,
@@ -156,6 +156,39 @@ export async function POST(
                     },
                     { onConflict: 'id' },
                 );
+
+                if (profileError) {
+                    structuredLog('ERROR', 'Failed to upsert student profile during invite', requestId, {
+                        error: profileError,
+                        studentId: student.id,
+                        authUserId,
+                    });
+                    captureException(profileError, {
+                        route: 'institution/students/[id]/invite',
+                        requestId,
+                        studentId: student.id,
+                        authUserId,
+                    });
+                    await supabase.from('admin_audit_logs').insert({
+                        action: 'generate_student_invite_failed',
+                        actor_admin_id: authCheck.userId,
+                        target_institution_id: membership.institutionId,
+                        new_poc_email: student.email,
+                        new_poc_id: authUserId,
+                        details: {
+                            studentId: student.id,
+                            stage: 'profile_upsert',
+                            error: profileError.message,
+                        },
+                    });
+                    return NextResponse.json(
+                        {
+                            success: false,
+                            error: 'Failed to activate the student profile. Please retry the invite.',
+                        },
+                        { status: 500 },
+                    );
+                }
             }
         }
 
@@ -202,9 +235,34 @@ export async function POST(
             .eq('institution_id', membership.institutionId);
 
         if (updateError) {
-            structuredLog('WARN', 'Failed to record the student invite window', requestId, {
+            structuredLog('ERROR', 'Failed to record the student invite window', requestId, {
                 error: updateError,
+                studentId: student.id,
             });
+            captureException(updateError, {
+                route: 'institution/students/[id]/invite',
+                requestId,
+                studentId: student.id,
+            });
+            await supabase.from('admin_audit_logs').insert({
+                action: 'generate_student_invite_failed',
+                actor_admin_id: authCheck.userId,
+                target_institution_id: membership.institutionId,
+                new_poc_email: student.email,
+                new_poc_id: authUserId,
+                details: {
+                    studentId: student.id,
+                    stage: 'invite_window_update',
+                    error: updateError.message,
+                },
+            });
+            return NextResponse.json(
+                {
+                    success: false,
+                    error: 'Failed to record the invite window. Please retry the invite.',
+                },
+                { status: 500 },
+            );
         }
 
         const { error: auditError } = await supabase.from('admin_audit_logs').insert({
@@ -221,7 +279,7 @@ export async function POST(
         });
 
         if (auditError) {
-            structuredLog('WARN', 'Failed to audit student invite', requestId, {
+            structuredLog('WARN', 'Failed to write student invite audit log', requestId, {
                 error: auditError,
             });
         }
@@ -229,13 +287,16 @@ export async function POST(
         return NextResponse.json({
             success: true,
             inviteLink,
-            email: student.email,
             inviteExpiresAt: inviteExpiresAt.toISOString(),
-            message:
-                'Single-use invite link generated. Any previously generated link is now invalid.',
         });
     } catch (error) {
-        captureException(error, { context: 'institutionStudentInvite', requestId });
+        structuredLog('ERROR', 'Unexpected error generating student invite', requestId, {
+            error,
+        });
+        captureException(error, {
+            route: 'institution/students/[id]/invite',
+            requestId,
+        });
         return NextResponse.json(
             { success: false, error: 'Failed to generate the invite link' },
             { status: 500 },
