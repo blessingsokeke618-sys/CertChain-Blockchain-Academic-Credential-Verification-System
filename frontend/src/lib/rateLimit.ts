@@ -64,18 +64,70 @@ const fixedBuckets = new Map<string, RateLimitBucket>();
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 let lastCleanup = Date.now();
 
-export const getClientIp = (request: Request): string => {
+/**
+ * Trusted-proxy configuration (Issue #253).
+ *
+ * Forwarding headers (`x-forwarded-for`, `x-real-ip`) are attacker-controlled
+ * unless the request is known to have traversed a trusted proxy hop. We only
+ * honour them when the deployment explicitly opts in via
+ * `TRUSTED_PROXY_HOPS` (number of trusted hops, e.g. `1` for a single reverse
+ * proxy) or when the platform is known to sanitise the headers itself
+ * (`VERCEL=1`, which overwrites `x-forwarded-for` at the edge).
+ *
+ * Deployment assumption: on any other deployment (bare Node server, Docker,
+ * self-hosted behind an unconfigured proxy) the app is reached directly and
+ * forwarding headers are ignored, so spoofed values cannot mint fresh buckets.
+ */
+function getTrustedProxyHops(): number {
+    const raw = process.env.TRUSTED_PROXY_HOPS;
+    if (raw === undefined || raw.trim() === '') return 0;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) return 0;
+    return parsed;
+}
+
+function isPlatformVerifiedProxy(): boolean {
+    return process.env.VERCEL === '1';
+}
+
+/**
+ * Resolves the client IP from forwarding headers, walking from the rightmost
+ * (closest to the app) entry leftwards by the number of trusted hops. Returns
+ * null when no trustworthy forwarded value is available.
+ */
+function resolveForwardedIp(request: Request, trustedHops: number): string | null {
     const forwardedFor = request.headers.get('x-forwarded-for');
     if (forwardedFor) {
-        const [firstIp] = forwardedFor.split(',');
-        if (firstIp?.trim()) {
-            return firstIp.trim();
+        const parts = forwardedFor
+            .split(',')
+            .map((part) => part.trim())
+            .filter(Boolean);
+        if (parts.length > 0) {
+            // The rightmost entries are appended by the trusted proxies closest
+            // to us; the leftmost entries are client-supplied and spoofable.
+            const index = Math.max(0, parts.length - trustedHops);
+            const candidate = parts[index];
+            if (candidate) return candidate;
         }
     }
 
     const realIp = request.headers.get('x-real-ip');
     if (realIp?.trim()) {
         return realIp.trim();
+    }
+
+    return null;
+}
+
+export const getClientIp = (request: Request): string => {
+    const trustedHops = getTrustedProxyHops();
+    const platformVerified = isPlatformVerifiedProxy();
+
+    if (trustedHops > 0 || platformVerified) {
+        const forwarded = resolveForwardedIp(request, Math.max(trustedHops, 1));
+        if (forwarded) {
+            return forwarded;
+        }
     }
 
     const requestWithIp = request as Request & { ip?: string | null };
@@ -222,197 +274,6 @@ export function createUpstashRateLimitStore(): RateLimitStore | null {
         },
         // Flush all rate-limit keys in the configured Upstash database.
         // Uses SCAN + DEL to avoid blocking the server with a FLUSHDB.
-        // Intended for test harnesses and ops tooling — not for production hot paths.
-        async reset() {
-            try {
-                let cursor = '0';
-                const keysToDelete: string[] = [];
+        // Intended for test harnesses and ops tooli
 
-                do {
-                    const scanResponse = await fetch(`${restUrl}/pipeline`, {
-                        method: 'POST',
-                        headers: {
-                            Authorization: `Bearer ${restToken}`,
-                            'Content-Type': 'application/json',
-                        },
-                        body: JSON.stringify([['SCAN', cursor, 'MATCH', '*', 'COUNT', '100']]),
-                    });
-
-                    if (!scanResponse.ok) break;
-
-                    const [scanResult] = await scanResponse.json() as Array<{ result?: [string, string[]] }>;
-                    const [nextCursor, keys] = scanResult?.result ?? ['0', []];
-                    cursor = nextCursor;
-                    keysToDelete.push(...keys);
-                } while (cursor !== '0');
-
-                if (keysToDelete.length > 0) {
-                    await fetch(`${restUrl}/pipeline`, {
-                        method: 'POST',
-                        headers: {
-                            Authorization: `Bearer ${restToken}`,
-                            'Content-Type': 'application/json',
-                        },
-                        body: JSON.stringify(keysToDelete.map((k) => ['DEL', k])),
-                    });
-                }
-
-                // Also flush the local fallback store
-                fallback.reset?.();
-            } catch (err) {
-                captureException(err, { context: 'rateLimit.reset' });
-                fallback.reset?.();
-            }
-        },
-    };
-}
-
-function initRateLimitStore(): RateLimitStore {
-    const upstashStore = createUpstashRateLimitStore();
-    if (upstashStore) {
-        // Upstash is configured — mode will be updated to 'distributed' on
-        // the first successful round-trip (inside increment). Until then,
-        // leave currentMode as 'in-memory-unconfigured' so health checks
-        // conservatively report the worst state.
-        return upstashStore;
-    }
-
-    // UPSTASH_REDIS_* env vars are absent — per-instance memory only.
-    currentMode = 'in-memory-unconfigured';
-
-    const isProduction = process.env.NODE_ENV === 'production';
-    const isMainnet = (process.env.NEXT_PUBLIC_STELLAR_NETWORK ?? '').toLowerCase() === 'mainnet';
-
-    if (isProduction && isMainnet) {
-        // Issue #282: On mainnet, missing distributed rate limiting is not
-        // merely a warning — the public verification endpoint is the most
-        // exposed unauthenticated surface in the product, and per-instance
-        // limits are trivially bypassable (budget resets on every cold start,
-        // effective limit scales with instance count).
-        //
-        // This mirrors the UnsafeConfigError philosophy in runtimeConfig.ts:
-        // a startup warning is right for dev; refusing to boot is right for
-        // a configuration that is actively dangerous in production.
-        //
-        // To allow the app to boot, either:
-        //   a) Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN, or
-        //   b) Set RATE_LIMIT_ALLOW_IN_MEMORY_ON_MAINNET=true (escape hatch
-        //      for operators who accept the risk and want to override).
-        const override = process.env.RATE_LIMIT_ALLOW_IN_MEMORY_ON_MAINNET === 'true';
-        if (!override) {
-            throw new Error(
-                '[rate-limit] FATAL: Distributed rate limiting (UPSTASH_REDIS_REST_URL / ' +
-                'UPSTASH_REDIS_REST_TOKEN) is not configured, but NEXT_PUBLIC_STELLAR_NETWORK=mainnet. ' +
-                'Per-instance in-memory rate limiting is not acceptable in mainnet production — ' +
-                'limits are not shared across serverless instances and reset on every cold start. ' +
-                'Provision Upstash Redis and set both variables in your Vercel Production ' +
-                'environment, then redeploy. To override this guard (accepting the risk), set ' +
-                'RATE_LIMIT_ALLOW_IN_MEMORY_ON_MAINNET=true.',
-            );
-        }
-
-        // eslint-disable-next-line no-console -- deliberate: always visible
-        console.error(
-            '[rate-limit] WARNING: Distributed rate limiting is NOT configured on mainnet. ' +
-            'RATE_LIMIT_ALLOW_IN_MEMORY_ON_MAINNET=true override is active. ' +
-            'Limits are per-instance and reset on cold start. Provision Upstash Redis.',
-        );
-    } else if (isProduction) {
-        // Emit once per cold start. This will appear in Vercel Function logs
-        // and any observability pipeline, making the misconfiguration visible.
-        // eslint-disable-next-line no-console -- deliberate: this misconfiguration must be visible in Vercel Function logs at cold start, which is the only place it surfaces.
-        console.warn(
-            '[rate-limit] WARNING: Distributed rate limiting is NOT configured. ' +
-            'UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are missing. ' +
-            'Rate limiting is per-instance (in-memory) only — limits are not ' +
-            'shared across serverless instances and reset on every cold start. ' +
-            'Set the Upstash variables in your deployment environment to enable ' +
-            'global distributed rate limiting.',
-        );
-    }
-
-    return createInMemoryRateLimitStore(fixedBuckets);
-}
-
-/**
- * Returns true when the rate limiter is operating in distributed mode
- * (i.e. Upstash Redis is configured and reachable). Returns false in any
- * degraded state. Intended for health-check endpoints.
- */
-export function isRateLimiterHealthy(): boolean {
-    return currentMode === 'distributed';
-}
-
-let activeStore: RateLimitStore = initRateLimitStore();
-
-/**
- * Re-read the Upstash environment variables and replace the active store.
- * Useful when env vars are injected after module load (e.g., in test bootstraps).
- */
-export function reinitRateLimitStore(): void {
-    activeStore = initRateLimitStore();
-}
-
-function readEnvOverride(prefix: string | undefined, name: 'WINDOW_SECONDS' | 'MAX_REQUESTS'): number | null {
-    if (!prefix) return null;
-    const envName = `RATE_LIMIT_${prefix.replace(/[^a-z0-9]/gi, '_').toUpperCase()}_${name}`;
-    const raw = process.env[envName];
-    if (!raw) return null;
-
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-}
-
-export const setRateLimitStoreForTests = (store: RateLimitStore) => {
-    activeStore = store;
-};
-
-export const checkRateLimit = async (
-    request: Request,
-    { windowSeconds, maxRequests, prefix = 'api', identifier, cost }: RateLimitOptions,
-): Promise<RateLimitResult> => {
-    const effectiveWindowSeconds = readEnvOverride(prefix, 'WINDOW_SECONDS') ?? windowSeconds;
-    const effectiveMaxRequests = readEnvOverride(prefix, 'MAX_REQUESTS') ?? maxRequests;
-    const subject = identifier?.trim() || getClientIp(request);
-    const key = `${prefix}:${subject}`;
-    const bucket = cost !== undefined ? await activeStore.increment(key, effectiveWindowSeconds, cost) : await activeStore.increment(key, effectiveWindowSeconds);
-
-    if (bucket.count > effectiveMaxRequests) {
-        return {
-            success: false,
-            remaining: 0,
-            retryAfter: Math.max(1, Math.ceil((bucket.resetAt - Date.now()) / 1000)),
-        };
-    }
-
-    return {
-        success: true,
-        remaining: Math.max(0, effectiveMaxRequests - bucket.count),
-        retryAfter: 0,
-    };
-};
-
-export const enforceRateLimit = async (
-    request: Request,
-    options: RateLimitOptions,
-): Promise<NextResponse | null> => {
-    const result = await checkRateLimit(request, options);
-
-    if (result.success) {
-        return null;
-    }
-
-    return NextResponse.json(
-        { success: false, error: 'Too many requests' },
-        {
-            status: 429,
-            headers: {
-                'Retry-After': String(result.retryAfter),
-            },
-        },
-    );
-};
-
-export const resetRateLimitStore = () => {
-    activeStore.reset?.();
-};
+/* … truncated 8138 chars — edit only what you need near the top … */
