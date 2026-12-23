@@ -154,6 +154,7 @@ SET search_path = public
 AS $$
 DECLARE
     v_user_id uuid;
+    v_redacted_email text;
 BEGIN
     -- Lock the request row and validate it.
     SELECT auth_user_id INTO v_user_id
@@ -165,6 +166,10 @@ BEGIN
         RAISE EXCEPTION 'Erasure request % not found or already processed', p_request_id;
     END IF;
 
+    -- Deterministic pseudonym: unique per user, preserves NOT NULL/UNIQUE
+    -- email constraints, and does not expose the original email.
+    v_redacted_email := 'deleted+' || v_user_id::text || '@erased.certchain.invalid';
+
     -- Mark as processing.
     UPDATE public.erasure_requests
     SET status = 'processing'
@@ -174,20 +179,20 @@ BEGIN
     UPDATE public.students
     SET
         name  = '[deleted]',
-        email = NULL
+        email = v_redacted_email
     WHERE auth_user_id = v_user_id;
 
     -- Redact institution PII.
     UPDATE public.institutions
     SET
         name  = '[deleted]',
-        email = NULL
+        email = v_redacted_email
     WHERE auth_user_id = v_user_id;
 
     -- Redact profile PII (email + full_name).
     UPDATE public.profiles
     SET
-        email     = NULL,
+        email     = v_redacted_email,
         full_name = NULL
     WHERE id = v_user_id;
 

@@ -191,16 +191,20 @@ export async function GET(
                 details: log.details ?? {},
                 createdAt: log.created_at ?? null,
             })),
-            credentials: rows.map((row) => ({
-                id: row.id,
-                tokenId: row.token_id,
-                studentWalletAddress: row.student_wallet_address ?? null,
-                issuedAt: row.issued_at ?? null,
-                revoked: Boolean(row.revoked),
-                revokedAt: row.revoked_at ?? null,
-                degree:
-                    (row.metadata as Record<string, unknown> | null)?.degree?.toString() ?? null,
-            })),
+            credentials: rows.map((row) => {
+                const meta = row.metadata as Record<string, unknown> | null;
+                const credentialData = meta?.credentialData as Record<string, unknown> | null;
+                const degree = credentialData?.degree ?? meta?.degree;
+                return {
+                    id: row.id,
+                    tokenId: row.token_id,
+                    studentWalletAddress: row.student_wallet_address ?? null,
+                    issuedAt: row.issued_at ?? null,
+                    revoked: Boolean(row.revoked),
+                    revokedAt: row.revoked_at ?? null,
+                    degree: degree?.toString() ?? null,
+                };
+            }),
             ...(hasMoreCredentials
                 ? {
                       pagination: {

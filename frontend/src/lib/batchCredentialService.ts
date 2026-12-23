@@ -320,32 +320,73 @@ export async function issueBatchCredentials(
 
         const studentIds = await lookupStudentIds(successfulItems.map((entry) => entry.item.row.studentWalletAddress));
 
-        const insertPayloads = successfulItems.map(({ rowResult, item }) =>
-            buildCredentialInsertPayload(
+        const insertPayloads = successfulItems.map(({ rowResult, item }) => ({
+            rowResult,
+            item,
+            payload: buildCredentialInsertPayload(
                 item,
                 rowResult.tokenId as string,
                 outcome.transactionHash,
                 context,
                 studentIds.get(item.row.studentWalletAddress) ?? null,
             ),
-        );
+        }));
+
+        const persistedTokenIds = new Set<string>();
+        const reconciliationErrors = new Map<string, string>();
 
         if (insertPayloads.length > 0) {
-            const { error: dbError } = await supabase.from('credentials').insert(insertPayloads);
-            if (dbError) {
-                // The credentials are already valid on-chain even though this
-                // insert failed — keep their report status as success (the
-                // off-chain indexer backfills the row from the `cred_iss`
-                // event as a self-healing fallback) rather than conflating a
-                // DB-write failure with an actual issuance failure.
+            const payloads = insertPayloads.map((entry) => entry.payload);
+            let dbError: { message: string } | null = null;
+            const insertResult = await supabase.from('credentials').insert(payloads);
+            dbError = insertResult.error;
+
+            if (!dbError) {
+                for (const entry of insertPayloads) {
+                    persistedTokenIds.add(entry.payload.token_id);
+                }
+            } else {
+                // The chain issuance already succeeded. Retry/reconcile per row so
+                // a single conflict (e.g. indexer skeleton row) or transient DB
+                // failure does not hide persistence loss or drop metadata.
                 captureException(dbError, { context: 'batchCredentialService_dbInsert', chunkIndex });
+                for (const entry of insertPayloads) {
+                    const tokenId = entry.payload.token_id;
+                    const upsertResult = await supabase
+                        .from('credentials')
+                        .upsert(entry.payload, { onConflict: 'token_id' });
+                    if (!upsertResult.error) {
+                        persistedTokenIds.add(tokenId);
+                        continue;
+                    }
+
+                    // One more plain retry for transient errors.
+                    const retryResult = await supabase
+                        .from('credentials')
+                        .insert(entry.payload);
+                    if (!retryResult.error) {
+                        persistedTokenIds.add(tokenId);
+                        continue;
+                    }
+
+                    const message = retryResult.error.message || upsertResult.error.message || dbError.message;
+                    reconciliationErrors.set(tokenId, message);
+                    captureException(retryResult.error, {
+                        context: 'batchCredentialService_dbReconcile',
+                        chunkIndex,
+                        tokenId,
+                    });
+                }
             }
 
-            for (const payload of insertPayloads) {
+            // Only notify for rows that are actually persisted/reconciled.
+            for (const entry of insertPayloads) {
+                const tokenId = entry.payload.token_id;
+                if (!persistedTokenIds.has(tokenId)) continue;
                 fetch('/api/notifications/trigger', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ type: 'issued', tokenId: payload.token_id }),
+                    body: JSON.stringify({ type: 'issued', tokenId }),
                 }).catch((err) => captureException(err, { context: 'batchCredentialService_notify' }));
             }
         }
@@ -354,21 +395,34 @@ export async function issueBatchCredentials(
             const item = chunk[rowResult.index];
             if (!item) continue;
 
-            reports.push(
-                rowResult.success
-                    ? {
-                          ...baseReport(item.row),
-                          status: 'success',
-                          tokenId: rowResult.tokenId,
-                          transactionHash: outcome.transactionHash,
-                          errorMessage: null,
-                      }
-                    : {
-                          ...baseReport(item.row),
-                          transactionHash: outcome.transactionHash,
-                          errorMessage: describeBatchRowError(rowResult.errorCode),
-                      },
-            );
+            if (!rowResult.success) {
+                reports.push({
+                    ...baseReport(item.row),
+                    transactionHash: outcome.transactionHash,
+                    errorMessage: describeBatchRowError(rowResult.errorCode),
+                });
+                continue;
+            }
+
+            const tokenId = rowResult.tokenId as string;
+            if (persistedTokenIds.has(tokenId)) {
+                reports.push({
+                    ...baseReport(item.row),
+                    status: 'success',
+                    tokenId,
+                    transactionHash: outcome.transactionHash,
+                    errorMessage: null,
+                });
+            } else {
+                reports.push({
+                    ...baseReport(item.row),
+                    status: 'needs_reconciliation',
+                    tokenId,
+                    transactionHash: outcome.transactionHash,
+                    errorMessage:
+                        `On-chain issuance succeeded but DB persistence failed; needs reconciliation. ${reconciliationErrors.get(tokenId) ?? ''}`.trim(),
+                });
+            }
         }
 
         processedSoFar += chunk.length;

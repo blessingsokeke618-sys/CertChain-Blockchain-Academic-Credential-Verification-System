@@ -111,18 +111,39 @@ export async function POST(request: NextRequest) {
             }
         };
 
-        const { error: jobError } = await supabase
+        // Deterministic key prevents duplicate queued emails for the same
+        // credential event when the trigger is retried or POSTed repeatedly.
+        const idempotencyKey = `credential-notification:${type}:${tokenId}`;
+
+        const { data: job, error: jobError } = await supabase
             .from('jobs')
             .insert({
                 name: 'send_email',
-                payload: jobPayload
-            });
+                payload: jobPayload,
+                idempotency_key: idempotencyKey,
+            })
+            .select('id')
+            .maybeSingle();
 
         if (jobError) {
+            // Unique violation means an equivalent job already exists.
+            if (jobError.code === '23505') {
+                const { data: existingJob } = await supabase
+                    .from('jobs')
+                    .select('id')
+                    .eq('idempotency_key', idempotencyKey)
+                    .maybeSingle();
+
+                return NextResponse.json({
+                    success: true,
+                    jobId: existingJob?.id ?? null,
+                    deduped: true,
+                });
+            }
             throw jobError;
         }
 
-        return NextResponse.json({ success: true });
+        return NextResponse.json({ success: true, jobId: job?.id ?? null, deduped: false });
     } catch (error) {
         structuredLog('ERROR', 'Failed to trigger notification', 'system', { error: String(error) });
         return NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 });
