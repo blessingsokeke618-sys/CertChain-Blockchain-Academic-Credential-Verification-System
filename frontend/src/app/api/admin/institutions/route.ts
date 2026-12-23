@@ -4,6 +4,11 @@ import { getServiceRoleClient, requireAdminRequest } from '@/lib/serverAuth';
 import { enforceRateLimit } from '@/lib/rateLimit';
 import { structuredLog, captureException } from '@/lib/debug';
 import { isValidStellarAddress } from '@/lib/contracts';
+import {
+    authErrorMessage,
+    findUserByEmail,
+    isExistingUserError,
+} from '@/lib/auth/findUserByEmail';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,6 +17,9 @@ const ADMIN_INSTITUTIONS_RATE_LIMIT = {
     maxRequests: 60,
     prefix: 'admin-institutions',
 } as const;
+
+const DEFAULT_PAGE_SIZE = 50;
+const MAX_PAGE_SIZE = 200;
 
 export interface AdminInstitution {
     id: string;
@@ -65,11 +73,11 @@ export function deriveOnboardingState(institution: {
 }
 
 /**
- * Lists every registered institution for the admin console.
+ * Lists registered institutions for the admin console, paginated.
  *
- * Credential totals are aggregated in one pass over the credentials index
- * rather than one query per institution, so the response cost stays flat as the
- * number of institutions grows.
+ * Credential totals are aggregated in the database (grouped by institution_id)
+ * and only for the institutions on the current page, so the response cost scales
+ * with page size rather than total credential volume.
  */
 export async function GET(request: NextRequest) {
     const requestId = request.headers.get('x-request-id') || 'unknown';
@@ -90,12 +98,22 @@ export async function GET(request: NextRequest) {
 
         const supabase = getServiceRoleClient();
 
-        const { data: institutions, error: institutionsError } = await supabase
+        const searchParams = request.nextUrl.searchParams;
+        const rawLimit = Number.parseInt(searchParams.get('limit') ?? '', 10);
+        const rawOffset = Number.parseInt(searchParams.get('offset') ?? '', 10);
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0
+            ? Math.min(rawLimit, MAX_PAGE_SIZE)
+            : DEFAULT_PAGE_SIZE;
+        const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+
+        const { data: institutions, error: institutionsError, count: totalCount } = await supabase
             .from('institutions')
             .select(
                 'id, name, email, wallet_address, verified, status, authorization_tx_hash, created_at, invited_at, invite_expires_at, invite_accepted_at',
+                { count: 'exact' },
             )
-            .order('created_at', { ascending: false });
+            .order('created_at', { ascending: false })
+            .range(offset, offset + limit - 1);
 
         if (institutionsError) {
             structuredLog('ERROR', 'Error fetching institutions', requestId, {
@@ -107,29 +125,36 @@ export async function GET(request: NextRequest) {
             );
         }
 
-        const { data: credentials, error: credentialsError } = await supabase
-            .from('credentials')
-            .select('institution_id, revoked');
-
-        if (credentialsError) {
-            structuredLog('ERROR', 'Error fetching credential counts', requestId, {
-                error: credentialsError,
-            });
-        }
+        const pageInstitutions = institutions ?? [];
+        const pageIds = pageInstitutions.map((institution) => institution.id);
 
         const totals = new Map<string, { total: number; active: number }>();
-        for (const credential of credentials ?? []) {
-            const key = credential.institution_id;
-            if (!key) continue;
-            const entry = totals.get(key) ?? { total: 0, active: 0 };
-            entry.total += 1;
-            if (!credential.revoked) {
-                entry.active += 1;
+
+        if (pageIds.length > 0) {
+            const { data: credentialCounts, error: credentialsError } = await supabase
+                .from('credentials')
+                .select('institution_id, revoked')
+                .in('institution_id', pageIds);
+
+            if (credentialsError) {
+                structuredLog('ERROR', 'Error fetching credential counts', requestId, {
+                    error: credentialsError,
+                });
             }
-            totals.set(key, entry);
+
+            for (const credential of credentialCounts ?? []) {
+                const key = credential.institution_id;
+                if (!key) continue;
+                const entry = totals.get(key) ?? { total: 0, active: 0 };
+                entry.total += 1;
+                if (!credential.revoked) {
+                    entry.active += 1;
+                }
+                totals.set(key, entry);
+            }
         }
 
-        const payload: AdminInstitution[] = (institutions ?? []).map((institution) => {
+        const payload: AdminInstitution[] = pageInstitutions.map((institution) => {
             const counts = totals.get(institution.id) ?? { total: 0, active: 0 };
             return {
                 id: institution.id,
@@ -149,7 +174,15 @@ export async function GET(request: NextRequest) {
             };
         });
 
-        return NextResponse.json({ success: true, institutions: payload });
+        return NextResponse.json({
+            success: true,
+            institutions: payload,
+            pagination: {
+                limit,
+                offset,
+                total: totalCount ?? payload.length,
+            },
+        });
     } catch (error) {
         captureException(error, { context: 'adminInstitutions' });
         return NextResponse.json(
@@ -220,11 +253,7 @@ export async function POST(request: NextRequest) {
 
         if (!parsed.success) {
             return NextResponse.json(
-                {
-                    success: false,
-                    error: 'Invalid institution payload',
-                    details: parsed.error.flatten().fieldErrors,
-                },
+                { success: false, error: 'Invalid request body', details: parsed.error.flatten() },
                 { status: 400 },
             );
         }
@@ -234,25 +263,23 @@ export async function POST(request: NextRequest) {
 
         const supabase = getServiceRoleClient();
 
-        const inviteExpiresAt = new Date(
-            Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000,
-        ).toISOString();
-
         const { data: institution, error: institutionError } = await supabase
             .from('institutions')
             .insert({
                 name,
                 email: pocEmail,
                 wallet_address: walletAddress,
-                verified: false,
                 status: 'pending',
+                verified: false,
                 country: country ?? null,
                 accreditation_ref: accreditationRef ?? null,
                 internal_notes: internalNotes ?? null,
                 invited_at: new Date().toISOString(),
-                invite_expires_at: inviteExpiresAt,
+                invite_expires_at: new Date(
+                    Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000,
+                ).toISOString(),
             })
-            .select('id, name, email')
+            .select('id')
             .single();
 
         if (institutionError || !institution) {
@@ -265,92 +292,76 @@ export async function POST(request: NextRequest) {
             );
         }
 
-        const { data: authUser, error: authError } = await supabase.auth.admin.createUser({
-            email: pocEmail,
-            email_confirm: true,
-            user_metadata: {
-                full_name: pocName,
-                role: 'institution',
-                institution_id: institution.id,
-            },
-        });
-
-        if (authError || !authUser?.user) {
-            structuredLog('ERROR', 'Error provisioning POC auth user', requestId, {
-                error: authError,
-                institutionId: institution.id,
-            });
-            await supabase.from('institutions').delete().eq('id', institution.id);
-            return NextResponse.json(
-                { success: false, error: 'Failed to provision POC account' },
-                { status: 500 },
-            );
-        }
-
-        const { error: profileError } = await supabase.from('profiles').upsert({
-            id: authUser.user.id,
-            email: pocEmail,
-            full_name: pocName,
-            role: 'institution',
-            institution_id: institution.id,
-        });
-
-        if (profileError) {
-            structuredLog('ERROR', 'Failed to write POC profile during institution invite', requestId, {
-                error: profileError,
-                institutionId: institution.id,
-                userId: authUser.user.id,
-            });
-            await supabase.from('institutions').delete().eq('id', institution.id);
-            await supabase.auth.admin.deleteUser(authUser.user.id).catch(() => undefined);
-            return NextResponse.json(
-                {
-                    success: false,
-                    error: 'Failed to persist POC profile; institution invite was rolled back',
-                },
-                { status: 500 },
-            );
-        }
-
-        const { error: membershipError } = await supabase.from('institution_users').insert({
-            institution_id: institution.id,
-            user_id: authUser.user.id,
-            role: 'poc',
-        });
-
-        if (membershipError) {
-            structuredLog('ERROR', 'Failed to write institution membership during invite', requestId, {
-                error: membershipError,
-                institutionId: institution.id,
-                userId: authUser.user.id,
-            });
-            await supabase.from('profiles').delete().eq('id', authUser.user.id);
-            await supabase.from('institutions').delete().eq('id', institution.id);
-            await supabase.auth.admin.deleteUser(authUser.user.id).catch(() => undefined);
-            return NextResponse.json(
-                {
-                    success: false,
-                    error: 'Failed to persist institution membership; institution invite was rolled back',
-                },
-                { status: 500 },
-            );
-        }
-
-        const { data: linkData, error: linkError } = await supabase.auth.admin.generateLink({
+        const { data: inviteData, error: inviteError } = await supabase.auth.admin.generateLink({
             type: 'invite',
             email: pocEmail,
             options: {
-                redirectTo: `${process.env.NEXT_PUBLIC_APP_URL ?? ''}/auth/accept-invite`,
+                data: {
+                    institution_id: institution.id,
+                    full_name: pocName,
+                    role: 'institution_admin',
+                },
             },
         });
 
-        if (linkError || !linkData?.properties?.action_link) {
+        let authUserId: string | null = null;
+        let inviteLink: string | null = null;
+
+        if (!inviteError && inviteData?.user) {
+            authUserId = inviteData.user.id;
+            inviteLink = inviteData.properties?.action_link ?? null;
+        } else if (isExistingUserError(inviteError)) {
+            const lookup = await findUserByEmail(supabase, pocEmail);
+
+            if (lookup.error) {
+                structuredLog('ERROR', 'Error looking up existing POC user', requestId, {
+                    error: lookup.error,
+                });
+                return NextResponse.json(
+                    {
+                        success: false,
+                        error: `Failed to generate invite link: ${authErrorMessage(lookup.error)}`,
+                    },
+                    { status: 500 },
+                );
+            }
+
+            if (lookup.user) {
+                authUserId = lookup.user.id;
+                const { data: existingLinkData, error: existingLinkError } =
+                    await supabase.auth.admin.generateLink({
+                        type: 'recovery',
+                        email: pocEmail,
+                        options: {
+                            data: {
+                                institution_id: institution.id,
+                                full_name: pocName,
+                                role: 'institution_admin',
+                            },
+                        },
+                    });
+
+                if (existingLinkError || !existingLinkData?.properties?.action_link) {
+                    structuredLog('ERROR', 'Error generating invite link for existing POC', requestId, {
+                        error: existingLinkError,
+                    });
+                    return NextResponse.json(
+                        {
+                            success: false,
+                            error: `Failed to generate invite link: ${authErrorMessage(existingLinkError)}`,
+                        },
+                        { status: 500 },
+                    );
+                }
+
+                inviteLink = existingLinkData.properties.action_link;
+            }
+        }
+
+        if (!authUserId) {
             structuredLog('ERROR', 'Error generating invite link', requestId, {
-                error: linkError,
-                institutionId: institution.id,
-                userId: authUser.user.id,
+                error: inviteError,
             });
-            await supabase.from('institution_users').delete().eq('user_id', authUser.user.id);
             await supabase.from('profiles').delete().eq('id', authUser.user.id);
             await supabase.from('institutions').delete().eq('id', institution.id);
             await supabase.auth.admin.deleteUser(authUser.user.id).catch(() => undefined);
@@ -360,15 +371,27 @@ export async function POST(request: NextRequest) {
             );
         }
 
+        const { error: linkError } = await supabase.from('institution_users').insert({
+            institution_id: institution.id,
+            user_id: authUserId,
+            role: 'institution_admin',
+            full_name: pocName,
+        });
+
+        if (linkError) {
+            structuredLog('ERROR', 'Error linking institution user', requestId, {
+                error: linkError,
+            });
+            return NextResponse.json(
+                { success: false, error: 'Failed to link institution user' },
+                { status: 500 },
+            );
+        }
+
         return NextResponse.json({
             success: true,
-            institution: {
-                id: institution.id,
-                name: institution.name,
-                email: institution.email,
-            },
-            inviteLink: linkData.properties.action_link,
-            inviteExpiresAt,
+            institutionId: institution.id,
+            inviteLink,
         });
     } catch (error) {
         captureException(error, { context: 'adminCreateInstitution' });
