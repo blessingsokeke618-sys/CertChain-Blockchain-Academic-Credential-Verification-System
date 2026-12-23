@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { CheckCircle2, Wallet } from 'lucide-react';
+import { CheckCircle2, LogOut, Wallet } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -36,6 +36,7 @@ export default function ClaimPage() {
     const {
         address,
         connect,
+        disconnect,
         isConnecting,
         walletName,
         capabilities,
@@ -89,6 +90,16 @@ export default function ClaimPage() {
             captureException(err, { context: 'claimConnectWallet' });
             setError('Could not connect your wallet. Make sure it is installed and unlocked.');
         }
+    };
+
+    const handleDisconnect = () => {
+        disconnect();
+        // Reset the form so a reconnect with a supported wallet starts fresh.
+        setStep('connect');
+        setEmail('');
+        setPassword('');
+        setConfirmPassword('');
+        setError('');
     };
 
     const handleSubmit = async (event: React.FormEvent) => {
@@ -284,6 +295,16 @@ export default function ClaimPage() {
                                 Disconnect and reconnect with Freighter, xBull, Lobstr or Hana —
                                 all of which do.
                             </p>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="mt-3 gap-1.5 border-warning/40 text-warning hover:bg-warning/15 hover:text-warning"
+                                onClick={handleDisconnect}
+                            >
+                                <LogOut className="h-3.5 w-3.5" />
+                                Disconnect wallet
+                            </Button>
                         </div>
                     )}
 
