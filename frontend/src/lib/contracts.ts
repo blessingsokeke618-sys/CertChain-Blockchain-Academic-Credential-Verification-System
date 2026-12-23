@@ -29,6 +29,46 @@ interface ContractInvocationResult<T = unknown> {
     returnValue: T | null;
 }
 
+export type TransactionSubmissionStatus = 'submitted' | 'pending' | 'success' | 'failed';
+
+export class TransactionPendingError extends Error {
+    readonly transactionHash: string;
+    readonly status: 'pending' = 'pending';
+
+    constructor(hash: string, maxAttempts: number) {
+        super(
+            `Transaction submitted but not confirmed after ${maxAttempts} attempts. ` +
+                `It may still succeed on-chain. Do not retry blindly; reconcile by transaction hash.`,
+        );
+        this.name = 'TransactionPendingError';
+        this.transactionHash = hash;
+    }
+}
+
+export function isTransactionPendingError(error: unknown): error is TransactionPendingError {
+    return (
+        error instanceof TransactionPendingError ||
+        (typeof error === 'object' &&
+            error !== null &&
+            (error as { name?: string }).name === 'TransactionPendingError' &&
+            typeof (error as { transactionHash?: unknown }).transactionHash === 'string')
+    );
+}
+
+export async function getSubmittedTransactionStatus(
+    hash: string,
+): Promise<{ hash: string; status: TransactionSubmissionStatus }> {
+    const response = await sorobanServer.getTransaction(hash);
+    if (response.status === 'SUCCESS') {
+        return { hash, status: 'success' };
+    }
+    if (response.status === 'FAILED') {
+        return { hash, status: 'failed' };
+    }
+    // NOT_FOUND / pending states are indeterminate from the client's perspective.
+    return { hash, status: 'pending' };
+}
+
 /**
  * Poll for transaction confirmation after sendTransaction()
  * Soroban transactions are async — sendTransaction() only queues them.
@@ -54,7 +94,9 @@ async function waitForConfirmation(hash: string, maxAttempts = 20): Promise<unkn
         debugLog(`Waiting for transaction confirmation (attempt ${i + 1}).`);
     }
 
-    throw new Error(`Transaction ${hash} not confirmed after ${maxAttempts} attempts`);
+    // Important: submission already happened. Reporting this as a definitive
+    // failure causes callers to retry and can create duplicate issuance.
+    throw new TransactionPendingError(hash, maxAttempts);
 }
 
 /**
