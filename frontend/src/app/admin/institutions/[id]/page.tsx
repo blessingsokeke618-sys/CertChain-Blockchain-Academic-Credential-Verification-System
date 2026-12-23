@@ -100,6 +100,9 @@ function InstitutionDetailContent() {
         newPocEmail: '',
         requesterEmail: '',
         verificationMethod: 'Institutional domain email verification',
+        evidenceType: 'support_ticket' as 'support_ticket' | 'call_recording' | 'signed_request' | 'registrar_letter',
+        evidenceReference: '',
+        secondApproverEmail: '',
         notes: '',
     });
 
@@ -187,6 +190,16 @@ function InstitutionDetailContent() {
             return;
         }
 
+        if (!handoverForm.evidenceReference.trim()) {
+            toast.error('Provide verifiable evidence reference (ticket/call/signed request)');
+            return;
+        }
+
+        if (!handoverForm.secondApproverEmail.trim()) {
+            toast.error('A second approver email is required');
+            return;
+        }
+
         try {
             setHandoverSubmitting(true);
 
@@ -215,6 +228,9 @@ function InstitutionDetailContent() {
                 newPocEmail: '',
                 requesterEmail: '',
                 verificationMethod: 'Institutional domain email verification',
+                evidenceType: 'support_ticket',
+                evidenceReference: '',
+                secondApproverEmail: '',
                 notes: '',
             });
 
@@ -405,6 +421,64 @@ function InstitutionDetailContent() {
                                             />
                                             <p className="text-[11px] text-muted-foreground">
                                                 Defensible proof of identity check performed before actioning
+                                            </p>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <div className="space-y-1.5">
+                                                <Label htmlFor="evidenceType">Evidence Type *</Label>
+                                                <select
+                                                    id="evidenceType"
+                                                    className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm"
+                                                    value={handoverForm.evidenceType}
+                                                    onChange={(e) =>
+                                                        setHandoverForm((f) => ({
+                                                            ...f,
+                                                            evidenceType: e.target.value as typeof f.evidenceType,
+                                                        }))
+                                                    }
+                                                    required
+                                                >
+                                                    <option value="support_ticket">Support ticket</option>
+                                                    <option value="call_recording">Call recording</option>
+                                                    <option value="signed_request">Signed request</option>
+                                                    <option value="registrar_letter">Registrar letter</option>
+                                                </select>
+                                            </div>
+                                            <div className="space-y-1.5">
+                                                <Label htmlFor="evidenceReference">Evidence Reference *</Label>
+                                                <Input
+                                                    id="evidenceReference"
+                                                    placeholder="Ticket #1042 / recording URL / doc ref"
+                                                    value={handoverForm.evidenceReference}
+                                                    onChange={(e) =>
+                                                        setHandoverForm((f) => ({
+                                                            ...f,
+                                                            evidenceReference: e.target.value,
+                                                        }))
+                                                    }
+                                                    required
+                                                />
+                                            </div>
+                                        </div>
+
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="secondApproverEmail">Second Approver Email *</Label>
+                                            <Input
+                                                id="secondApproverEmail"
+                                                type="email"
+                                                placeholder="security-approver@university.edu"
+                                                value={handoverForm.secondApproverEmail}
+                                                onChange={(e) =>
+                                                    setHandoverForm((f) => ({
+                                                        ...f,
+                                                        secondApproverEmail: e.target.value,
+                                                    }))
+                                                }
+                                                required
+                                            />
+                                            <p className="text-[11px] text-muted-foreground">
+                                                Second approver or signer for the handover request (must differ from requester)
                                             </p>
                                         </div>
 

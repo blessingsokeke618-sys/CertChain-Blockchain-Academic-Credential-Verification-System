@@ -71,9 +71,20 @@ interface CsvCredential {
     } | null;
 }
 
+function neutralizeSpreadsheetFormula(value: unknown): string {
+    const str = String(value ?? '');
+    // Prevent spreadsheet formula execution when CSV is opened in Excel/Sheets.
+    // Prefix a single quote to any cell whose first non-whitespace char is a
+    // formula trigger. The quote is a standard inert marker for CSV imports.
+    if (/^[\t\r\n ]*[=+\-@]/.test(str)) {
+        return "'" + str;
+    }
+    return str;
+}
+
 export function toCsv(credentials: CsvCredential[]): string {
     const headers = ['token_id', 'student_name', 'credential_type', 'degree', 'major', 'gpa', 'issue_date', 'issued_at', 'status'];
-    const escape = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const escape = (v: unknown) => `"${neutralizeSpreadsheetFormula(v).replace(/"/g, '""')}"`;
     const rows = credentials.map((c) => {
         const d = c.metadata?.credentialData ?? {};
         return [

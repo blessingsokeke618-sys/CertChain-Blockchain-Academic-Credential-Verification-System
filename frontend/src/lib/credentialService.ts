@@ -4,6 +4,7 @@ import {
     issueCredentialOnStellar,
     generateCredentialHash,
     revokeCredentialOnStellar,
+    isTransactionPendingError,
 } from './contracts';
 import { CREDENTIAL_HASH_ALGORITHM, CREDENTIAL_METADATA_SCHEMA_VERSION } from './credentialHash';
 import { buildAcrediaVerifiableCredential, type AcrediaVerifiableCredential } from './verifiableCredential';
@@ -216,6 +217,16 @@ export async function issueCredential(
             metadataHash: metadataPath,
         };
     } catch (error) {
+        if (isTransactionPendingError(error)) {
+            // Submission succeeded but confirmation is indeterminate. Do NOT
+            // report as a definitive failure — callers must reconcile by hash.
+            recordMetric('issuance.pending', 1, {
+                credentialType: data.credentialType,
+                institutionId: data.institutionId,
+            });
+            captureException(error, { context: 'issueCredential_service_pending' });
+            throw error;
+        }
         recordMetric('issuance.failure', 1, {
             credentialType: data.credentialType,
             institutionId: data.institutionId,

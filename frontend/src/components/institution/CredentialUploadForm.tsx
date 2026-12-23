@@ -17,7 +17,7 @@ import {
     type CredentialData,
     type CredentialIssueProgressStep,
 } from '@/lib/credentialService';
-import { isValidAddress } from '@/lib/contracts';
+import { isValidAddress, isTransactionPendingError } from '@/lib/contracts';
 import { validateCredentialDraft } from '@/lib/credentialValidation';
 import { toast } from 'sonner';
 import { captureException } from '@/lib/debug';
@@ -265,6 +265,16 @@ export function CredentialUploadForm({
             }
         } catch (error: unknown) {
             captureException(error, { context: 'handleConfirmIssue' });
+            if (isTransactionPendingError(error)) {
+                // Do not report indeterminate confirmation as a failure —
+                // retrying can create duplicate credentials.
+                toast(
+                    `Transaction submitted (hash: ${error.transactionHash}) but confirmation is still pending. ` +
+                        `Reconcile by transaction hash before retrying.`,
+                    { id: 'issue-credential', duration: 8000 },
+                );
+                return;
+            }
             toast.error((error instanceof Error ? error.message : String(error)) || 'Failed to issue credential', {
                 id: 'issue-credential',
             });

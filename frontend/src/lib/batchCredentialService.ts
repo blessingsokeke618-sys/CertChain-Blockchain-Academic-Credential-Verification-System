@@ -4,6 +4,7 @@ import {
     batchIssueCredentialOnStellar,
     describeBatchRowError,
     generateCredentialHash,
+    isTransactionPendingError,
     type BatchIssueOutcome,
 } from './contracts';
 import { CREDENTIAL_HASH_ALGORITHM, CREDENTIAL_METADATA_SCHEMA_VERSION } from './credentialHash';
@@ -32,7 +33,8 @@ export interface BatchIssuanceRowReport {
     studentWalletAddress: string;
     credentialType: string;
     degree: string;
-    status: 'success' | 'failed';
+    /** 'pending' means the tx was submitted but confirmation is indeterminate. */
+    status: 'success' | 'failed' | 'pending';
     tokenId: string | null;
     transactionHash: string | null;
     errorMessage: string | null;
@@ -42,6 +44,8 @@ export interface BatchIssuanceSummary {
     total: number;
     succeeded: number;
     failed: number;
+    /** Rows submitted on-chain whose confirmation status is indeterminate. */
+    pending: number;
     rows: BatchIssuanceRowReport[];
     /** Rows from chunks that were never attempted because an earlier chunk failed outright. */
     remainingRows: CsvCredentialRow[];
@@ -279,6 +283,20 @@ export async function issueBatchCredentials(
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             captureException(error, { context: 'batchCredentialService_chunkIssue', chunkIndex });
+            if (isTransactionPendingError(error)) {
+                // The transaction was submitted; confirmation is indeterminate.
+                // Do NOT mark as failed or retry — that can duplicate issuance.
+                for (const item of chunk) {
+                    reports.push({
+                        ...baseReport(item.row),
+                        status: 'pending',
+                        transactionHash: error.transactionHash,
+                        errorMessage: message,
+                    });
+                }
+                remainingRows = chunks.slice(chunkIndex + 1).flatMap((c) => c.map((item) => item.row));
+                break;
+            }
             for (const item of chunk) {
                 reports.push({ ...baseReport(item.row), errorMessage: message });
             }
@@ -357,18 +375,30 @@ export async function issueBatchCredentials(
     }
 
     const succeeded = reports.filter((r) => r.status === 'success').length;
+    const pending = reports.filter((r) => r.status === 'pending').length;
+    const failed = rows.length - succeeded - pending;
 
     return {
         total: rows.length,
         succeeded,
-        failed: rows.length - succeeded,
+        failed,
+        pending,
         rows: reports,
         remainingRows,
     };
 }
 
+function neutralizeSpreadsheetFormula(value: unknown): string {
+    const str = String(value ?? '');
+    // Prevent spreadsheet formula execution when CSV is opened in Excel/Sheets.
+    if (/^[\t\r\n ]*[=+\-@]/.test(str)) {
+        return "'" + str;
+    }
+    return str;
+}
+
 function csvEscape(value: unknown): string {
-    return `"${String(value ?? '').replace(/"/g, '""')}"`;
+    return `"${neutralizeSpreadsheetFormula(value).replace(/"/g, '""')}"`;
 }
 
 export function buildBatchIssuanceReportCsv(summary: BatchIssuanceSummary): string {
