@@ -100,18 +100,70 @@ const fixedBuckets = new Map<string, RateLimitBucket>();
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 let lastCleanup = Date.now();
 
-export const getClientIp = (request: Request): string => {
+/**
+ * Trusted-proxy configuration (Issue #253).
+ *
+ * Forwarding headers (`x-forwarded-for`, `x-real-ip`) are attacker-controlled
+ * unless the request is known to have traversed a trusted proxy hop. We only
+ * honour them when the deployment explicitly opts in via
+ * `TRUSTED_PROXY_HOPS` (number of trusted hops, e.g. `1` for a single reverse
+ * proxy) or when the platform is known to sanitise the headers itself
+ * (`VERCEL=1`, which overwrites `x-forwarded-for` at the edge).
+ *
+ * Deployment assumption: on any other deployment (bare Node server, Docker,
+ * self-hosted behind an unconfigured proxy) the app is reached directly and
+ * forwarding headers are ignored, so spoofed values cannot mint fresh buckets.
+ */
+function getTrustedProxyHops(): number {
+    const raw = process.env.TRUSTED_PROXY_HOPS;
+    if (raw === undefined || raw.trim() === '') return 0;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) return 0;
+    return parsed;
+}
+
+function isPlatformVerifiedProxy(): boolean {
+    return process.env.VERCEL === '1';
+}
+
+/**
+ * Resolves the client IP from forwarding headers, walking from the rightmost
+ * (closest to the app) entry leftwards by the number of trusted hops. Returns
+ * null when no trustworthy forwarded value is available.
+ */
+function resolveForwardedIp(request: Request, trustedHops: number): string | null {
     const forwardedFor = request.headers.get('x-forwarded-for');
     if (forwardedFor) {
-        const [firstIp] = forwardedFor.split(',');
-        if (firstIp?.trim()) {
-            return firstIp.trim();
+        const parts = forwardedFor
+            .split(',')
+            .map((part) => part.trim())
+            .filter(Boolean);
+        if (parts.length > 0) {
+            // The rightmost entries are appended by the trusted proxies closest
+            // to us; the leftmost entries are client-supplied and spoofable.
+            const index = Math.max(0, parts.length - trustedHops);
+            const candidate = parts[index];
+            if (candidate) return candidate;
         }
     }
 
     const realIp = request.headers.get('x-real-ip');
     if (realIp?.trim()) {
         return realIp.trim();
+    }
+
+    return null;
+}
+
+export const getClientIp = (request: Request): string => {
+    const trustedHops = getTrustedProxyHops();
+    const platformVerified = isPlatformVerifiedProxy();
+
+    if (trustedHops > 0 || platformVerified) {
+        const forwarded = resolveForwardedIp(request, Math.max(trustedHops, 1));
+        if (forwarded) {
+            return forwarded;
+        }
     }
 
     const requestWithIp = request as Request & { ip?: string | null };
