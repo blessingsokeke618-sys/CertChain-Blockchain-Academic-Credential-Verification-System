@@ -128,7 +128,7 @@ export function PublicCredentialCard({ credential }: PublicCredentialCardProps) 
                             <Award className="h-8 w-8 text-primary" />
                         </div>
                         <div>
-                            <h1 className="text-2xl font-bold text-foreground">{credential.degree}</h1>
+                            <h2 className="text-2xl font-bold text-foreground">{credential.degree}</h2>
                             <p className="text-sm text-muted-foreground">{credential.institutionName}</p>
                         </div>
                     </div>
