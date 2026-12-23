@@ -47,9 +47,10 @@ export async function GET(request: NextRequest) {
     });
 
     // Only expose public, non-PII columns of verified institutions.
-    // email is excluded (PII); name and wallet are public business identifiers.
+    // Read from the restricted registry view (not the institutions table) so
+    // non-public columns (email, auth_user_id, etc.) are never selectable here.
     const { data, error } = await client
-        .from('institutions')
+        .from('institution_registry')
         .select('id, name, wallet_address, authorization_tx_hash, created_at')
         .eq('verified', true)
         .order('created_at', { ascending: false });
