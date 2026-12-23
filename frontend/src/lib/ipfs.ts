@@ -116,25 +116,75 @@ export async function uploadJSONToIPFS(data: unknown): Promise<string> {
     }
 }
 
+// CIDv0 (base58btc, 46 chars starting Qm) or CIDv1 (base32 lowercase, starts with baf...).
+const CID_PATTERN = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|[bB][a-z2-7]{58,}|[zZ][a-km-zA-HJ-NP-Z1-9]{48,})$/;
+
+/**
+ * Validates and normalizes an IPFS URI/CID/path into a safe gateway path.
+ * Rejects empty values, malformed CIDs, traversal segments, and any segment
+ * that would alter the request target (e.g. containing ?, #, spaces, or
+ * percent-encoding tricks). Each path segment is encoded before joining.
+ */
+export function normalizeIpfsCidPath(cidOrUri: string): { cid: string; path: string } {
+    if (!cidOrUri || cidOrUri.trim() === '') {
+        throw new Error('IPFS URI is empty');
+    }
+
+    const trimmed = cidOrUri.trim();
+    const withoutScheme = trimmed.replace(/^ipfs:\/\//i, '');
+
+    // Reject anything that could inject a different host/path/query/fragment
+    // before we interpret the CID/path structure.
+    if (/[?#\\]/.test(withoutScheme) || /\s/.test(withoutScheme)) {
+        throw new Error('IPFS URI contains unsafe characters');
+    }
+
+    const segments = withoutScheme.split('/').filter((s) => s.length > 0);
+    if (segments.length === 0) {
+        throw new Error('IPFS URI is missing a CID');
+    }
+
+    const [cid, ...rest] = segments;
+    if (!CID_PATTERN.test(cid)) {
+        throw new Error('IPFS CID is invalid');
+    }
+
+    for (const segment of rest) {
+        if (segment === '.' || segment === '..') {
+            throw new Error('IPFS path contains unsafe traversal segments');
+        }
+        // Only allow a conservative set of filename characters; everything else
+        // must be representable via encodeURIComponent (and we reject raw % to
+        // avoid double-encoding/ambiguity).
+        if (segment.includes('%')) {
+            throw new Error('IPFS path segments must not be percent-encoded');
+        }
+        if (!/^[A-Za-z0-9._-]+$/.test(segment)) {
+            throw new Error('IPFS path contains unsafe characters');
+        }
+    }
+
+    const encodedPath = rest.length > 0 ? '/' + rest.map(encodeURIComponent).join('/') : '';
+    return { cid, path: encodedPath };
+}
+
 export function getIPFSUrl(cidOrUri: string): string {
     if (!cidOrUri || cidOrUri.trim() === '') {
         return '#';
     }
 
-    const fullPath = cidOrUri.replace('ipfs://', '');
-    const parts = fullPath.split('/');
-    const cid = parts[0];
-    const path = parts.length > 1 ? '/' + parts.slice(1).join('/') : '';
-
-    if (!cid || cid === 'undefined' || cid === 'null') {
+    try {
+        const { cid, path } = normalizeIpfsCidPath(cidOrUri);
+        return `${PINATA_GATEWAY}/ipfs/${encodeURIComponent(cid)}${path}`;
+    } catch {
+        // Keep link rendering deterministic for invalid stored values.
         return '#';
     }
-
-    return `${PINATA_GATEWAY}/ipfs/${cid}${path}`;
 }
 export async function fetchFromIPFS(cid: string): Promise<unknown> {
     try {
-        const url = getIPFSUrl(cid);
+        const { cid: safeCid, path } = normalizeIpfsCidPath(cid);
+        const url = `${PINATA_GATEWAY}/ipfs/${encodeURIComponent(safeCid)}${path}`;
         const response = await fetch(url);
         if (!response.ok) {
             throw new Error(`Failed to fetch from IPFS: ${response.statusText}`);

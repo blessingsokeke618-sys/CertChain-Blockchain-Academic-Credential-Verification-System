@@ -1,8 +1,10 @@
 'use client';
 
 import { useState } from 'react';
-import { Check, Copy, ExternalLink } from 'lucide-react';
+import { AlertCircle, Check, Copy, ExternalLink } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+
+type CopyState = 'idle' | 'copied' | 'failed';
 
 /**
  * A long cryptographic identifier — hash, CID, contract or wallet address.
@@ -22,17 +24,26 @@ export function CopyableValue({
     href?: string;
     hrefLabel?: string;
 }) {
-    const [copied, setCopied] = useState(false);
+    const [copyState, setCopyState] = useState<CopyState>('idle');
 
     const copy = async () => {
         try {
             await navigator.clipboard.writeText(value);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 2000);
+            setCopyState('copied');
+            window.setTimeout(() => setCopyState('idle'), 2000);
         } catch {
-            // Clipboard access can be blocked; the value stays selectable.
+            // Clipboard access can be blocked by browser permissions policy.
+            setCopyState('failed');
+            window.setTimeout(() => setCopyState('idle'), 3000);
         }
     };
+
+    const ariaLabel =
+        copyState === 'copied'
+            ? `${label} copied`
+            : copyState === 'failed'
+              ? `Copy ${label} failed — select the text manually`
+              : `Copy ${label}`;
 
     return (
         <div className="min-w-0">
@@ -48,10 +59,12 @@ export function CopyableValue({
                         variant="ghost"
                         size="sm"
                         onClick={copy}
-                        aria-label={copied ? `${label} copied` : `Copy ${label}`}
+                        aria-label={ariaLabel}
                     >
-                        {copied ? (
+                        {copyState === 'copied' ? (
                             <Check className="h-4 w-4 text-success" />
+                        ) : copyState === 'failed' ? (
+                            <AlertCircle className="h-4 w-4 text-destructive" />
                         ) : (
                             <Copy className="h-4 w-4" />
                         )}
@@ -70,6 +83,11 @@ export function CopyableValue({
                     )}
                 </div>
             </dd>
+            {copyState === 'failed' && (
+                <p className="mt-1 text-xs text-destructive" role="alert">
+                    Copy failed — select and copy the text manually.
+                </p>
+            )}
         </div>
     );
 }
