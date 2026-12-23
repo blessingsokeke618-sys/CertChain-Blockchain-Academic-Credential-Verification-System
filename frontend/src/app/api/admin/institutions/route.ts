@@ -362,6 +362,9 @@ export async function POST(request: NextRequest) {
             structuredLog('ERROR', 'Error generating invite link', requestId, {
                 error: inviteError,
             });
+            await supabase.from('profiles').delete().eq('id', authUser.user.id);
+            await supabase.from('institutions').delete().eq('id', institution.id);
+            await supabase.auth.admin.deleteUser(authUser.user.id).catch(() => undefined);
             return NextResponse.json(
                 { success: false, error: 'Failed to generate invite link' },
                 { status: 500 },

@@ -135,7 +135,36 @@ export async function GET(
             });
         }
 
+        // Fetch exact credential counts separately so the capped preview page
+        // does not undercount institutions with more rows than CREDENTIAL_PAGE_SIZE.
+        const { count: totalCredentialCount, error: totalCountError } = await supabase
+            .from('credentials')
+            .select('id', { count: 'exact', head: true })
+            .eq('institution_id', parsedId.data);
+
+        if (totalCountError) {
+            structuredLog('ERROR', 'Error counting institution credentials', requestId, {
+                error: totalCountError,
+            });
+        }
+
+        const { count: activeCredentialCount, error: activeCountError } = await supabase
+            .from('credentials')
+            .select('id', { count: 'exact', head: true })
+            .eq('institution_id', parsedId.data)
+            .eq('revoked', false);
+
+        if (activeCountError) {
+            structuredLog('ERROR', 'Error counting active institution credentials', requestId, {
+                error: activeCountError,
+            });
+        }
+
         const rows = credentials ?? [];
+        const credentialCount = totalCredentialCount ?? rows.length;
+        const activeCount =
+            activeCredentialCount ?? rows.filter((row) => !row.revoked).length;
+        const hasMoreCredentials = credentialCount > rows.length;
 
         return NextResponse.json({
             success: true,
@@ -148,8 +177,8 @@ export async function GET(
                 status: institution.status ?? 'pending',
                 authorizationTxHash: institution.authorization_tx_hash ?? null,
                 createdAt: institution.created_at ?? null,
-                credentialCount: rows.length,
-                activeCredentialCount: rows.filter((row) => !row.revoked).length,
+                credentialCount,
+                activeCredentialCount: activeCount,
                 poc: pocProfile,
             },
             auditLogs: (auditLogs ?? []).map((log) => ({
@@ -172,6 +201,16 @@ export async function GET(
                 degree:
                     (row.metadata as Record<string, unknown> | null)?.degree?.toString() ?? null,
             })),
+            ...(hasMoreCredentials
+                ? {
+                      pagination: {
+                          total: credentialCount,
+                          limit: CREDENTIAL_PAGE_SIZE,
+                          returned: rows.length,
+                          hasMore: true,
+                      },
+                  }
+                : {}),
         });
     } catch (error) {
         captureException(error, { context: 'adminInstitutionDetail' });
