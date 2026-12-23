@@ -19,12 +19,29 @@ const handoverSchema = z.object({
     newPocName: z.string().trim().min(2, 'Name must be at least 2 characters').max(100),
     newPocEmail: z.string().trim().email('Invalid new POC email address').max(254),
     requesterEmail: z.string().trim().email('Invalid requester email address').max(254),
+    // Structured, verifiable evidence is required (no free-form-only handover).
     verificationMethod: z
         .string()
         .trim()
         .min(5, 'Please specify the verification method used to confirm identity')
         .max(500),
+    evidenceType: z.enum(['support_ticket', 'call_recording', 'signed_request', 'registrar_letter'], {
+        message: 'Select a valid evidence type',
+    }),
+    evidenceReference: z
+        .string()
+        .trim()
+        .min(5, 'Provide the ticket/call-recording/signed-request reference')
+        .max(500),
+    secondApproverEmail: z
+        .string()
+        .trim()
+        .email('Invalid second approver email address')
+        .max(254),
     notes: z.string().trim().max(1000).optional(),
+}).refine((v) => v.secondApproverEmail.toLowerCase() !== v.requesterEmail.toLowerCase(), {
+    message: 'Second approver must be different from the requester',
+    path: ['secondApproverEmail'],
 });
 
 /**
@@ -87,8 +104,16 @@ export async function POST(
             );
         }
 
-        const { newPocName, newPocEmail, requesterEmail, verificationMethod, notes } =
-            parsedBody.data;
+        const {
+            newPocName,
+            newPocEmail,
+            requesterEmail,
+            verificationMethod,
+            evidenceType,
+            evidenceReference,
+            secondApproverEmail,
+            notes,
+        } = parsedBody.data;
 
         const supabase = getServiceRoleClient();
 
@@ -324,7 +349,21 @@ export async function POST(
                 .eq('auth_user_id', oldAuthUserId);
         }
 
-        // 8. Record audit log.
+        // 8. Record audit log (immutable evidence metadata for the handover).
+        const auditDetails = {
+            newPocName,
+            verificationMethod,
+            evidence: {
+                type: evidenceType,
+                reference: evidenceReference,
+                secondApproverEmail,
+                recordedAt: new Date().toISOString(),
+            },
+            notes: notes || null,
+            actionLinkGenerated: Boolean(actionLink),
+            oldAccountDeactivated: oldPocDeactivated,
+        };
+
         const { error: auditError } = await supabase.from('admin_audit_logs').insert({
             action: 'poc_handover',
             actor_admin_id: adminCheck.userId,
@@ -334,13 +373,7 @@ export async function POST(
             previous_poc_id: oldAuthUserId,
             new_poc_email: newPocEmail,
             new_poc_id: newAuthUserId,
-            details: {
-                newPocName,
-                verificationMethod,
-                notes: notes || null,
-                actionLinkGenerated: Boolean(actionLink),
-                oldAccountDeactivated: oldPocDeactivated,
-            },
+            details: auditDetails,
         });
 
         if (auditError) {
