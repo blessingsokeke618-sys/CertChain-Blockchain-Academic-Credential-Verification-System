@@ -53,7 +53,23 @@ export default function ClaimPage() {
     // student who connects one of those would fill in the form and only then
     // hit a dead end, so the form is withheld and the swap is asked for up
     // front (ACREDIA-STELLAR#272).
-    const canSignMessage = capabilities?.signMessage ?? true;
+    //
+    // Three-state: 'loading' while capabilities have not been resolved yet,
+    // 'yes' once confirmed, 'no' once rejected (issue #287). Defaulting to
+    // true before capabilities load would briefly show the claim form for
+    // wallets like Albedo/Rabet that cannot sign messages.
+    const signMessageCapability: 'loading' | 'yes' | 'no' =
+        // capabilities is null until the wallet connects and the adapter
+        // resolves them; treat that as still loading only when a wallet is
+        // already connected. If no wallet is connected yet there is nothing
+        // to gate on.
+        address && capabilities === null
+            ? 'loading'
+            : capabilities?.signMessage
+              ? 'yes'
+              : capabilities === null
+                ? 'yes' // no wallet connected — no gate needed yet
+                : 'no';
 
     const [step, setStep] = useState<Step>('connect');
     const [email, setEmail] = useState('');
@@ -244,7 +260,17 @@ export default function ClaimPage() {
                       */}
                     {!address && claimBlockedOnThisDevice && <MobileWalletNotice />}
 
-                    {address && !canSignMessage && (
+                    {address && signMessageCapability === 'loading' && (
+                        <div
+                            className="rounded-lg border border-border bg-secondary/20 px-4 py-3 text-sm text-muted-foreground"
+                            role="status"
+                            aria-live="polite"
+                        >
+                            Checking wallet capabilities…
+                        </div>
+                    )}
+
+                    {address && signMessageCapability === 'no' && (
                         <div
                             className="rounded-lg border border-warning/25 bg-warning/8 px-4 py-3 text-sm text-warning"
                             role="alert"
@@ -261,7 +287,7 @@ export default function ClaimPage() {
                         </div>
                     )}
 
-                    {address && canSignMessage && (
+                    {address && signMessageCapability === 'yes' && (
                         <form onSubmit={handleSubmit} className="space-y-5">
                             <div className="space-y-2">
                                 <Label htmlFor="claim-email">Email</Label>
