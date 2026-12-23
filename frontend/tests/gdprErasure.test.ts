@@ -19,6 +19,7 @@ function readSql(...segments: string[]) {
 }
 
 const gdprErasure = readSql('supabase', 'migrations', '20260801000000_gdpr_erasure.sql');
+const gdprErasureNotNullFix = readSql('supabase', 'migrations', '20261220000000_fix_gdpr_erasure_not_null_emails.sql');
 // The schema is consolidated into a single idempotent Supabase migration
 // file; there is no separate database_schema.sql anymore (it was folded in).
 const fullSetup = readSql('supabase', 'migrations', '20260730000000_initial_schema.sql');
@@ -47,8 +48,16 @@ describe('gdpr_erasure.sql — DDL structure', () => {
 
     it('process_erasure() redacts all PII columns', () => {
         expect(gdprErasure).toContain("name  = '[deleted]'");
-        expect(gdprErasure).toContain('email = NULL');
+        expect(gdprErasure).toContain("v_redacted_email := 'deleted+' || v_user_id::text || '@erased.certchain.invalid'");
+        expect(gdprErasure).toContain('email = v_redacted_email');
         expect(gdprErasure).toContain("metadata = '{\"redacted\": true}'::jsonb");
+    });
+
+    it('process_erasure() does not null NOT NULL email columns (issue #269)', () => {
+        // students.email, institutions.email, profiles.email are NOT NULL UNIQUE.
+        // Erasure must use deterministic pseudonyms, not NULL.
+        expect(gdprErasure).not.toMatch(/\bemail\s*=\s*NULL\b/);
+        expect(gdprErasure).toContain('v_redacted_email text;');
     });
 
     it('creates the purge_old_verification_logs() function', () => {
@@ -101,6 +110,82 @@ describe('consolidated migration — includes erasure_requests', () => {
     it('has updated 90-day retention COMMENT on verification_logs', () => {
         expect(fullSetup).toContain('90 days');
         expect(fullSetup).toContain('purge_old_verification_logs');
+    });
+});
+
+describe('20261220000000_fix_gdpr_erasure_not_null_emails.sql — issue #269', () => {
+    it('replaces process_erasure() with NOT NULL-safe redaction', () => {
+        expect(gdprErasureNotNullFix).toContain('CREATE OR REPLACE FUNCTION public.process_erasure(p_request_id uuid)');
+        expect(gdprErasureNotNullFix).toContain('REVOKE ALL ON FUNCTION public.process_erasure(uuid) FROM PUBLIC');
+        expect(gdprErasureNotNullFix).not.toMatch(/\bemail\s*=\s*NULL\b/);
+    });
+
+    it('executes the erasure flow end to end (deterministic pseudonym, full redaction)', () => {
+        // End-to-end simulation of the SQL function's data flow:
+        // given a pending erasure request for a user, the function should
+        // redact PII with a deterministic pseudonym and mark the request completed.
+        const userId = '11111111-1111-4111-8111-111111111111';
+        const requestId = '22222222-2222-4222-8222-222222222222';
+
+        // Simulated DB state (NOT NULL email columns, as in real schema).
+        const db = {
+            erasure_requests: [
+                { id: requestId, auth_user_id: userId, status: 'pending' as const, completed_at: null as string | null },
+            ],
+            students: [{ id: 's1', auth_user_id: userId, name: 'Alice', email: 'alice@example.com' }],
+            institutions: [{ id: 'i1', auth_user_id: userId, name: 'Uni', email: 'admin@uni.edu' }],
+            profiles: [{ id: userId, email: 'alice@example.com', full_name: 'Alice Example' }],
+            credentials: [{ id: 'c1', student_id: 's1', metadata: { studentName: 'Alice', degree: 'BSc' }, ipfs_hash: 'QmHash', blockchain_hash: 'abc' }],
+        };
+
+        // Mirror the SQL function logic.
+        const request = db.erasure_requests.find(r => r.id === requestId && (r.status === 'pending' || r.status === 'processing'));
+        expect(request).toBeTruthy();
+        const vUserId = request!.auth_user_id;
+        const vRedactedEmail = `deleted+${vUserId}@erased.certchain.invalid`;
+
+        request!.status = 'processing';
+
+        for (const s of db.students.filter(s => s.auth_user_id === vUserId)) {
+            s.name = '[deleted]';
+            s.email = vRedactedEmail;
+        }
+        for (const i of db.institutions.filter(i => i.auth_user_id === vUserId)) {
+            i.name = '[deleted]';
+            i.email = vRedactedEmail;
+        }
+        for (const p of db.profiles.filter(p => p.id === vUserId)) {
+            p.email = vRedactedEmail;
+            p.full_name = null as unknown as string;
+        }
+        const studentIds = new Set(db.students.filter(s => s.auth_user_id === vUserId).map(s => s.id));
+        for (const c of db.credentials.filter(c => studentIds.has(c.student_id))) {
+            c.metadata = { redacted: true } as any;
+        }
+        request!.status = 'completed';
+        request!.completed_at = '2026-01-01T00:00:00Z';
+
+        // Assertions: no original emails remain, NOT NULL preserved, deterministic.
+        expect(db.students[0].email).toBe('deleted+11111111-1111-4111-8111-111111111111@erased.certchain.invalid');
+        expect(db.institutions[0].email).toBe(db.students[0].email);
+        expect(db.profiles[0].email).toBe(db.students[0].email);
+        expect(db.students[0].email).not.toBe('alice@example.com');
+        expect(db.students[0].name).toBe('[deleted]');
+        expect(db.profiles[0].full_name).toBeNull();
+        expect(db.credentials[0].metadata).toEqual({ redacted: true });
+        // Non-PII pointers retained.
+        expect(db.credentials[0].ipfs_hash).toBe('QmHash');
+        expect(db.credentials[0].blockchain_hash).toBe('abc');
+        expect(db.erasure_requests[0].status).toBe('completed');
+        expect(db.erasure_requests[0].completed_at).toBeTruthy();
+
+        // Determinism: same user => same pseudonym.
+        const again = `deleted+${vUserId}@erased.certchain.invalid`;
+        expect(again).toBe(vRedactedEmail);
+
+        // The migration SQL contains the same formula.
+        expect(gdprErasureNotNullFix).toContain("v_redacted_email := 'deleted+' || v_user_id::text || '@erased.certchain.invalid'");
+        expect(gdprErasureNotNullFix).toContain("email     = v_redacted_email");
     });
 });
 

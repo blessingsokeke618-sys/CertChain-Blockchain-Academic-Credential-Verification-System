@@ -50,8 +50,9 @@ const context = {
     issuer: createKeypairSigner(issuerKeypair),
 };
 
-function stubSupabase(options: { insertError?: unknown } = {}) {
+function stubSupabase(options: { insertError?: unknown; upsertError?: unknown } = {}) {
     const insertMock = vi.fn().mockResolvedValue({ error: options.insertError ?? null });
+    const upsertMock = vi.fn().mockResolvedValue({ error: options.upsertError ?? null });
     const inMock = vi.fn().mockResolvedValue({ data: [], error: null });
 
     const fromMock = vi.fn((table: string) => {
@@ -59,12 +60,12 @@ function stubSupabase(options: { insertError?: unknown } = {}) {
             return { select: vi.fn().mockReturnValue({ in: inMock }) };
         }
         if (table === 'credentials') {
-            return { insert: insertMock };
+            return { insert: insertMock, upsert: upsertMock };
         }
         throw new Error(`Unexpected table in test: ${table}`);
     });
 
-    return { fromMock, insertMock, inMock };
+    return { fromMock, insertMock, upsertMock, inMock };
 }
 
 describe('issueBatchCredentials', () => {
@@ -288,12 +289,51 @@ describe('issueBatchCredentials', () => {
         expect(summary.rows.find((r) => r.rowNumber === 41)).toBeUndefined();
     });
 
-    it('keeps a row marked success if issuance succeeded on-chain even when the DB insert fails', async () => {
+    it('does not report success when DB persistence fails and reconciliation also fails (issue #268)', async () => {
         const { supabase } = await import('../src/lib/supabase');
         const { batchIssueCredentialOnStellar } = await import('../src/lib/contracts');
         const { issueBatchCredentials } = await import('../src/lib/batchCredentialService');
 
-        const { fromMock } = stubSupabase({ insertError: { message: 'db unavailable' } });
+        const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const { fromMock } = stubSupabase({
+            insertError: { message: 'db unavailable' },
+            upsertError: { message: 'db unavailable' },
+        });
+        vi.mocked(supabase.from).mockImplementation(fromMock as never);
+        vi.mocked(batchIssueCredentialOnStellar).mockResolvedValue({
+            transactionHash: 'tx-1',
+            results: [{ index: 0, success: true, tokenId: '1', errorCode: null }],
+        });
+
+        const summary = await issueBatchCredentials([makeRow()], context);
+
+        expect(summary.succeeded).toBe(0);
+        expect(summary.failed).toBe(1);
+        expect(summary.rows[0].status).toBe('needs_reconciliation');
+        expect(summary.rows[0].tokenId).toBe('1');
+        expect(summary.rows[0].transactionHash).toBe('tx-1');
+        expect(summary.rows[0].errorMessage).toMatch(/needs reconciliation/i);
+        // No success notification when persistence did not succeed.
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        vi.unstubAllGlobals();
+    });
+
+    it('reconciles a failed batch insert via upsert and reports success only after persistence (issue #268)', async () => {
+        const { supabase } = await import('../src/lib/supabase');
+        const { batchIssueCredentialOnStellar } = await import('../src/lib/contracts');
+        const { issueBatchCredentials } = await import('../src/lib/batchCredentialService');
+
+        const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+        vi.stubGlobal('fetch', fetchMock);
+
+        // Batch insert fails (e.g. conflict with indexer skeleton), but per-row upsert succeeds.
+        const { fromMock, upsertMock } = stubSupabase({
+            insertError: { message: 'duplicate key value violates unique constraint' },
+            upsertError: null,
+        });
         vi.mocked(supabase.from).mockImplementation(fromMock as never);
         vi.mocked(batchIssueCredentialOnStellar).mockResolvedValue({
             transactionHash: 'tx-1',
@@ -304,7 +344,10 @@ describe('issueBatchCredentials', () => {
 
         expect(summary.succeeded).toBe(1);
         expect(summary.rows[0].status).toBe('success');
-        expect(summary.rows[0].tokenId).toBe('1');
+        expect(upsertMock).toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        vi.unstubAllGlobals();
     });
 });
 
