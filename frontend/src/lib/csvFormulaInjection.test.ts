@@ -51,6 +51,7 @@ describe('CSV formula injection neutralization', () => {
             total: 1,
             succeeded: 0,
             failed: 1,
+            pending: 0,
             rows: [
                 {
                     rowNumber: 2,
