@@ -148,10 +148,15 @@ export function BatchCredentialImport({
             setSummary(result);
             setPhase('summary');
 
-            if (result.failed === 0) {
+            if (result.failed === 0 && result.pending === 0) {
                 toast.success(`All ${result.succeeded} credentials issued successfully!`, {
                     id: 'batch-issue',
                 });
+            } else if (result.pending > 0) {
+                toast.warning(
+                    `${result.succeeded} of ${result.total} credentials issued. ${result.pending} pending confirmation (reconcile by transaction hash before retrying)${result.failed > 0 ? `, ${result.failed} failed` : ''} — see the report for details.`,
+                    { id: 'batch-issue', duration: 8000 },
+                );
             } else {
                 toast.warning(
                     `${result.succeeded} of ${result.total} credentials issued. ${result.failed} failed — see the report for details.`,
@@ -396,6 +401,12 @@ function BatchSummaryView({
                     <p className="text-xs text-muted-foreground">Failed</p>
                 </div>
             </div>
+            {summary.pending > 0 && (
+                <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning">
+                    {summary.pending} transaction(s) are pending confirmation. Reconcile by transaction hash
+                    before retrying to avoid duplicate issuance.
+                </div>
+            )}
 
             <div className="max-h-64 overflow-y-auto rounded-lg border border-border">
                 <table className="w-full text-sm">
@@ -418,6 +429,10 @@ function BatchSummaryView({
                                     {r.status === 'success' ? (
                                         <span className="inline-flex items-center gap-1 text-success">
                                             <CheckCircle2 className="h-4 w-4" /> Success
+                                        </span>
+                                    ) : r.status === 'pending' ? (
+                                        <span className="inline-flex items-center gap-1 text-warning">
+                                            Pending
                                         </span>
                                     ) : (
                                         <span className="inline-flex items-center gap-1 text-destructive">

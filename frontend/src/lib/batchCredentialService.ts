@@ -44,6 +44,8 @@ export interface BatchIssuanceSummary {
     total: number;
     succeeded: number;
     failed: number;
+    /** Rows submitted on-chain whose confirmation status is indeterminate. */
+    pending: number;
     rows: BatchIssuanceRowReport[];
     /** Rows from chunks that were never attempted because an earlier chunk failed outright. */
     remainingRows: CsvCredentialRow[];
@@ -373,11 +375,14 @@ export async function issueBatchCredentials(
     }
 
     const succeeded = reports.filter((r) => r.status === 'success').length;
+    const pending = reports.filter((r) => r.status === 'pending').length;
+    const failed = rows.length - succeeded - pending;
 
     return {
         total: rows.length,
         succeeded,
-        failed: rows.length - succeeded,
+        failed,
+        pending,
         rows: reports,
         remainingRows,
     };
